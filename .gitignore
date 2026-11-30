@@ -1,0 +1,33 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Virtual environments
+.venv/
+
+# Credentials and environment variables
+.env
+.env.*
+!.env.example
+
+# Testing artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Vector database
+data/vector_store/
+
+# Source documents
+data/documents/*.pdf
+
+# Generated evaluation artifacts
+data/evaluation_datasets/
+reports/metrics/
+
+# Execution logs
+logs/

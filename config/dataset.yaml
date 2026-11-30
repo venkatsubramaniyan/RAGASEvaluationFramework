@@ -1,0 +1,12 @@
+version: "1.0"
+
+documents_dir: data/documents
+
+datasets:
+  development:
+    path: data/golden/development.jsonl
+    expected_count: 35
+
+  holdout:
+    path: data/golden/holdout.jsonl
+    expected_count: 15

@@ -1,0 +1,33 @@
+version: "1.0"
+
+dataset_config_path: config/dataset.yaml
+rag_config_path: config/rag.yaml
+
+generation:
+  split: development
+  sample_limit: 5
+  output_directory: data/evaluation_datasets
+  run_id: baseline_smoke
+  resume: true
+  concurrency: 1
+
+scoring:
+  input_path: data/evaluation_datasets/baseline_smoke.jsonl
+  output_directory: reports/metrics
+
+  judge_model_env: JUDGE_MODEL_PRIMARY
+  embedding_model_env: EMBEDDING_MODEL
+
+  metrics:
+    - context_precision
+    - context_recall
+    - faithfulness
+    - answer_relevancy
+    - answer_correctness
+
+  sample_concurrency: 5
+  metric_concurrency: 5
+  max_concurrent_metric_tasks: 10
+
+  timeout_seconds: 180
+  max_retries: 3
