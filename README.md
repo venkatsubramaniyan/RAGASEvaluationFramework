@@ -269,3 +269,47 @@ a worker thread must coordinate shutdown explicitly. Windows console Ctrl+C is
 supported, but external process termination on Windows may bypass Python's
 SIGTERM handler. Force-kill, machine loss and non-cooperative blocking work cannot
 be made graceful by this mechanism.
+
+## Local evaluation dashboard
+
+The optional React dashboard reads a versioned snapshot exported from local
+datasets, index manifests, run summaries and telemetry. It does not call model
+APIs or modify evaluation artifacts. The exporter writes
+`dashboard/public/data/dashboard.v1.json`; this generated file is ignored by
+Git and should remain local because it includes dataset questions, answers and
+retrieved context.
+
+From the repository root, export the current local artifacts and launch the
+dashboard:
+
+```powershell
+uv run python -m utils.dashboard_export
+Set-Location .\dashboard
+npm ci
+npm run dev
+```
+
+Open the localhost URL printed by Vite. After adding or changing local
+artifacts, rerun the exporter and use **Refresh dashboard data**. The app
+provides overview, sample exploration, metric analytics, token/cost and API
+trace exploration, experiment comparison, index/provenance, execution history,
+and a quality-gates status page. Unknown, incomplete, or incompatible data is
+shown as unavailable rather than inferred as zero. Comparisons suppress score
+deltas when dataset hashes or sample coverage differ.
+
+For offline checks and a production bundle:
+
+```powershell
+Set-Location .\dashboard
+npm run typecheck
+npm run test
+npm run lint
+npm run build
+```
+
+The exporter limits structured telemetry to recognized fields and safe
+identifiers, and excludes raw exceptions and request payloads. Dataset text is
+intentionally displayed by this local tool and is not scrubbed; the snapshot
+must be treated as sensitive local data. The dashboard does not upload data,
+but this is not an absolute guarantee against sensitive content in source
+artifacts. Quality-gate thresholds and pass/fail evaluation are not implemented.
