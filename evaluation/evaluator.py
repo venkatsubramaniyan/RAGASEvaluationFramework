@@ -6,6 +6,7 @@ import time
 from config.schemas import ScoringConfig
 from evaluation.schemas import EvaluationSample
 from utils.exception_classification import classify_exception
+from utils.execution_context import execution_scope
 
 
 logger = logging.getLogger(__name__)
@@ -66,34 +67,47 @@ class Evaluator:
             async with metric_semaphore:
                 async with self.global_semaphore:
 
-                    start = time.perf_counter()
-                    try:
-                        result = await metric.ascore(
-                            **metric_inputs[name]
-                        )
-
-                        score = float(result.value)
-
-                        if not math.isfinite(score):
-                            raise ValueError(
-                                f"Invalid score for "
-                                f"{sample.test_id}: {name}"
+                    with execution_scope(metric=name) as context:
+                        start = time.perf_counter()
+                        try:
+                            result = await metric.ascore(
+                                **metric_inputs[name]
                             )
-                    except Exception as exc:
-                        logger.error(
-                            "Metric %s failed: %s, %.3f seconds",
-                            name if name in metric_inputs else "<unknown>",
-                            classify_exception(exc),
+
+                            score = float(result.value)
+
+                            if not math.isfinite(score):
+                                raise ValueError(
+                                    f"Invalid score for "
+                                    f"{sample.test_id}: {name}"
+                                )
+                        except BaseException as exc:
+                            if context is not None:
+                                context.telemetry.record(
+                                    "metric", status="cancelled" if isinstance(
+                                        exc, asyncio.CancelledError) else "failed",
+                                    duration_seconds=time.perf_counter() - start, score=None,
+                                )
+                            if isinstance(exc, Exception):
+                                logger.error(
+                                    "Metric %s failed: %s, %.3f seconds",
+                                    name if name in metric_inputs else "<unknown>",
+                                    classify_exception(exc),
+                                    time.perf_counter() - start,
+                                )
+                            raise
+
+                        if context is not None:
+                            context.telemetry.record(
+                                "metric", status="completed", score=score,
+                                duration_seconds=time.perf_counter() - start,
+                            )
+                        logger.debug(
+                            "Metric %s completed: %.3f seconds",
+                            name,
                             time.perf_counter() - start,
                         )
-                        raise
-
-                    logger.debug(
-                        "Metric %s completed: %.3f seconds",
-                        name,
-                        time.perf_counter() - start,
-                    )
-                    return name, score
+                        return name, score
 
         tasks = []
 

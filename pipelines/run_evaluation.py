@@ -19,9 +19,12 @@ from evaluation.evaluator import Evaluator
 from utils.checkpoint import RunCheckpoint, atomic_json
 from utils.config_loader import load_config, resolve_path
 from utils.dataset_loader import load_jsonl
+from utils.dataset_provenance import provenance_identity, read_provenance
+from utils.execution_context import execution_scope
 from utils.exception_classification import classify_exception
 from utils.logger import setup_logging
 from utils.shutdown import ShutdownCoordinator, ShutdownInterrupted
+from utils.telemetry import TelemetryError, new_id, telemetry_run
 
 
 logger = logging.getLogger(__name__)
@@ -88,6 +91,7 @@ async def _run_evaluation(config_path: str, shutdown: ShutdownCoordinator) -> No
     if len(samples_by_id) != len(samples):
         raise ValueError("Input dataset contains duplicate sample IDs")
     dataset_hash = hashlib.sha256(input_bytes).hexdigest()
+    provenance = read_provenance(input_path, dataset_hash, samples)
 
     load_dotenv(resolve_path(".env"))
     judge_model = os.environ[settings.judge_model_env]
@@ -108,12 +112,27 @@ async def _run_evaluation(config_path: str, shutdown: ShutdownCoordinator) -> No
         "models": {"judge": judge_model, "embedding": embedding_model},
         "metrics": settings.metrics,
     }
+    if provenance is not None:
+        manifest["dataset_provenance"] = {
+            "generation_run_id": provenance.generation_run_id,
+            "index_fingerprint": provenance.index.index_fingerprint,
+            "provenance_sha256": provenance_identity(provenance),
+        }
 
-    with RunCheckpoint(results_path, manifest, settings.resume, (summary_path,)) as checkpoint:
+    telemetry_path = results_path.with_name(results_path.stem + ".telemetry.jsonl")
+    with (RunCheckpoint(results_path, manifest, settings.resume, (summary_path,)) as checkpoint,
+          telemetry_run(telemetry_path, "evaluation_scoring", run_id,
+                        settings.resume, checkpoint_resumed=checkpoint.is_resume) as telemetry):
+        checkpoint_records = checkpoint.read_records()
         successful = _successful_records(
-            checkpoint.read_records(), samples_by_id, settings.metrics
+            checkpoint_records, samples_by_id, settings.metrics
         )
         checkpoint.prepare_append()
+        telemetry.check_checkpoint_history(
+            successful, failed_ids=[
+                record["test_id"] for record in checkpoint_records if record["status"] == "failed"
+            ],
+        )
         results_path.touch(exist_ok=True)
         previously_completed = len(successful)
         pending = [sample for sample in samples if sample.test_id not in successful]
@@ -135,27 +154,38 @@ async def _run_evaluation(config_path: str, shutdown: ShutdownCoordinator) -> No
                 async def evaluate_one(sample):
                     if shutdown.requested:
                         return None
-                    sample_start = time.perf_counter()
-                    record = {
-                        "test_id": sample.test_id,
-                        "category": sample.category,
-                        "scenario_type": sample.scenario_type,
-                        "severity": sample.severity,
-                    }
-                    try:
-                        scores = await evaluator.evaluate_sample(sample)
-                        record.update({"status": "completed", "scores": scores})
-                    except Exception as exc:
-                        logger.exception("Sample evaluation failed")
-                        record.update({
-                            "status": "failed",
-                            "scores": {},
-                            "error_type": classify_exception(exc),
-                        })
-                    record["duration_seconds"] = round(
-                        time.perf_counter() - sample_start, 2
-                    )
-                    return record
+                    with execution_scope(sample_id=sample.test_id, sample_attempt_id=new_id(),
+                                         operation="evaluation"):
+                        sample_start = time.perf_counter()
+                        record = {
+                            "test_id": sample.test_id,
+                            "category": sample.category,
+                            "scenario_type": sample.scenario_type,
+                            "severity": sample.severity,
+                        }
+                        try:
+                            scores = await evaluator.evaluate_sample(sample)
+                            record.update({"status": "completed", "scores": scores})
+                        except TelemetryError:
+                            raise
+                        except asyncio.CancelledError:
+                            telemetry.record("sample", status="cancelled",
+                                             duration_seconds=time.perf_counter() - sample_start)
+                            raise
+                        except Exception as exc:
+                            logger.exception("Sample evaluation failed")
+                            record.update({
+                                "status": "failed",
+                                "scores": {},
+                                "error_type": classify_exception(exc),
+                            })
+                        record["duration_seconds"] = round(
+                            time.perf_counter() - sample_start, 2
+                        )
+                        telemetry.record("sample", status=record["status"],
+                                         duration_seconds=record["duration_seconds"],
+                                         scores=record["scores"])
+                        return record
 
                 def persist(record):
                     nonlocal newly_completed
@@ -237,6 +267,9 @@ async def _run_evaluation(config_path: str, shutdown: ShutdownCoordinator) -> No
             "embedding_model": embedding_model,
             "input_dataset": settings.input_path,
             "dataset_hash": dataset_hash,
+            "dataset_provenance": (
+                provenance.model_dump(mode="json") if provenance is not None else None
+            ),
             "total_samples": len(samples),
             "evaluated_samples": len(results),
             "failed_samples": len(failures),

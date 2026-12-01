@@ -21,6 +21,11 @@ htmlcov/
 
 # Vector database
 data/vector_store/
+data/vector_store-r3-smoke-20261201-1920/
+
+# Local smoke-test configuration
+config/rag-r3-smoke-20261201-1920.yaml
+config/evaluation-r3-smoke-20261201-1920.yaml
 
 # Source documents
 data/documents/*.pdf

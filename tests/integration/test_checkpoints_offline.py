@@ -16,6 +16,7 @@ import pipelines.generate_evaluation_dataset as generation
 import pipelines.run_evaluation as scoring
 from utils.checkpoint import RunCheckpoint, atomic_json
 from utils.shutdown import ShutdownCoordinator, ShutdownInterrupted
+from utils.index_manifest import IndexManifest, _index_identity, validate_index as real_validate_index
 
 
 pytestmark = pytest.mark.integration
@@ -104,6 +105,22 @@ def setup_run(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(generation, "load_dotenv", lambda *_args: None)
     monkeypatch.setattr(scoring, "load_dotenv", lambda *_args: None)
+    index_data = {
+        "schema_version": 1, "collection_name": "collection", "collection_id": "test-collection",
+        "source_documents": [{"name": "doc.pdf", "sha256": "a" * 64}],
+        "embedding_model": "embedding-model", "embedding_dimensions": 3,
+        "chunking": {"chunk_size": 100, "chunk_overlap": 10, "encoding": "cl100k_base"},
+        "distance_metric": "cosine", "indexed_chunk_count": 1, "indexed_content_sha256": "b" * 64,
+        "created_at": "2026-01-01T00:00:00Z", "ingestion_run_id": "ingest",
+    }
+    index_data["index_fingerprint"] = _index_identity(index_data)
+    fake_index = IndexManifest.model_validate(index_data)
+    fake_sources = {
+        chunk_id: {"document": "doc.pdf", "page_number": 1}
+        for chunk_id in ("1", "one", "two")
+    }
+    monkeypatch.setattr(generation, "validate_index", lambda *_args: (fake_index, fake_sources))
+    monkeypatch.setattr("utils.index_manifest.validate_index", lambda *_args: (fake_index, fake_sources))
 
     state = SimpleNamespace(
         config=config, config_path=config_path, golden=golden, prompt=prompt,
@@ -253,7 +270,7 @@ def test_manifest_rejects_input_or_model_change(setup_run, monkeypatch, pipeline
         path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
     else:
         monkeypatch.setenv("GENERATION_MODEL" if pipeline == "generation" else "TEST_JUDGE", "changed-model")
-    with pytest.raises(ValueError, match="manifest is incompatible"):
+    with pytest.raises(ValueError, match="manifest is incompatible|provenance does not match"):
         generate(state) if pipeline == "generation" else evaluate(state)
 
 
@@ -1246,14 +1263,205 @@ def test_scoring_grace_expiry_cancels_and_resumes(setup_run, monkeypatch):
         summary = json.loads(state.summary.read_text(encoding="utf-8"))
         assert summary["status"] == "interrupted"
         assert (summary["evaluated_samples"], summary["failed_samples"]) == (0, 0)
+        telemetry_path = state.results.with_name("scoring.telemetry.summary.json")
+        telemetry = json.loads(telemetry_path.read_text(encoding="utf-8"))
+        assert telemetry["status"] == "interrupted"
+        assert all(telemetry["samples"][sample]["executions"][0]["status"] == "cancelled"
+                   for sample in ("sample-1", "sample-2"))
         assert all(client.closed for client in state.clients)
         should_block[0] = False
         set_config(state, "scoring", resume=True, shutdown_grace_seconds=10)
         await scoring.run_evaluation(str(state.config_path))
         assert len(records(state.results)) == 3
         assert json.loads(state.summary.read_text(encoding="utf-8"))["status"] == "completed"
+        telemetry = json.loads(telemetry_path.read_text(encoding="utf-8"))
+        assert telemetry["status"] == "completed"
+        assert [event["status"] for event in telemetry["samples"]["sample-1"]["executions"]] == [
+            "cancelled", "completed",
+        ]
 
     asyncio.run(verify())
+
+
+def test_generation_worker_context_and_resume_telemetry(setup_run, monkeypatch):
+    import httpx
+    from utils.openai_client_factory import OpenAIClientFactory
+
+    state = setup_run
+    set_config(state, "generation", concurrency=2)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-key")
+    factory = OpenAIClientFactory()
+    barrier = threading.Barrier(2)
+    clients = []
+
+    class Rag:
+        def __enter__(self):
+            self.client = factory.create_sync_client()
+            self.client._client._transport.close()
+            for transport in self.client._client._mounts.values():
+                if transport is not None:
+                    transport.close()
+            self.client._client._mounts.clear()
+            self.client._client._transport = httpx.MockTransport(lambda request: httpx.Response(
+                200, json={"object": "list", "model": "text-embedding-3-small",
+                           "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+                           "usage": {"prompt_tokens": 2, "total_tokens": 2}},
+            ))
+            clients.append(self.client)
+            return self
+
+        def __exit__(self, *_args):
+            self.client.close()
+
+        def answer(self, question):
+            if question != "question 3":
+                barrier.wait(timeout=10)
+            self.client.embeddings.create(model="text-embedding-3-small", input=question)
+            return SimpleNamespace(response="answer", retrieved_contexts=[], retrieved_chunk_ids=[])
+
+    monkeypatch.setattr(generation, "build_rag_pipeline", lambda _config: Rag())
+    generate(state)
+    path = state.output.with_name("generation.telemetry.summary.json")
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    assert set(summary["samples"]) == {"sample-1", "sample-2", "sample-3"}
+    assert all(value["totals"]["embedding_calls"] == 1 for value in summary["samples"].values())
+    assert summary["totals"]["input_tokens"] == 6
+    assert clients[0].is_closed()
+    set_config(state, "generation", resume=True, concurrency=1)
+    generate(state)
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    assert summary["totals"]["embedding_calls"] == 3
+    assert len(clients) == 1
+    assert_checkpoint_unlocked(state.output.with_name("generation.telemetry.jsonl"))
+
+
+def test_scoring_preserves_generation_provenance_without_index(setup_run, monkeypatch):
+    state = setup_run
+    generate(state)
+    sidecar = state.output.with_name("generation.provenance.json")
+    provenance = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert provenance["retrieved_chunks"]["1"] == {"document": "doc.pdf", "page_number": 1}
+    monkeypatch.setattr("utils.index_manifest.validate_index",
+                        lambda *_args: (_ for _ in ()).throw(AssertionError("index accessed")))
+    evaluate(state)
+    summary = json.loads(state.summary.read_text(encoding="utf-8"))
+    assert summary["dataset_provenance"] == provenance
+    scoring_manifest = json.loads(state.results.with_name("scoring.manifest.json").read_text(encoding="utf-8"))
+    assert scoring_manifest["dataset_provenance"]["index_fingerprint"] == provenance["index"]["index_fingerprint"]
+
+
+def test_scoring_legacy_dataset_marks_provenance_unknown(setup_run):
+    state = setup_run
+    generate(state)
+    state.output.with_name("generation.provenance.json").unlink()
+    evaluate(state)
+    assert json.loads(state.summary.read_text(encoding="utf-8"))["dataset_provenance"] is None
+
+
+def test_scoring_rejects_mismatched_dataset_provenance(setup_run):
+    state = setup_run
+    generate(state)
+    path = state.output.with_name("generation.provenance.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["dataset_sha256"] = "0" * 64
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="provenance"):
+        evaluate(state)
+
+
+def test_generation_resume_rejects_changed_index_fingerprint(setup_run, monkeypatch):
+    state = setup_run
+    generate(state)
+    set_config(state, "generation", resume=True)
+    old_index, sources = generation.validate_index(None, None)
+    changed = old_index.model_dump(mode="json")
+    changed["indexed_content_sha256"] = "c" * 64
+    changed["index_fingerprint"] = _index_identity(changed)
+    monkeypatch.setattr(generation, "validate_index",
+                        lambda *_args: (IndexManifest.model_validate(changed), sources))
+    with pytest.raises(ValueError, match="manifest is incompatible"):
+        generate(state)
+
+
+def test_real_index_mutation_rejects_resume_but_not_scoring(setup_run, monkeypatch):
+    from config.schemas import RAGConfig
+    from rag.schemas import DocumentChunk
+    from rag.vector_store import VectorStore
+    from utils.config_loader import load_config, resolve_path
+    from utils.index_manifest import create_index_manifest, fingerprint_documents
+
+    state = setup_run
+    config = load_config(state.rag_config, RAGConfig)
+    (resolve_path(config.documents_dir) / "doc.pdf").write_bytes(b"synthetic pdf")
+    chunks = [DocumentChunk(chunk_id="1", document="doc.pdf", page_number=1, text="context")]
+    vectors = [[0.1, 0.2, 0.3]]
+    store = VectorStore(config.vector_store, create_if_missing=True)
+    store.upsert_chunks(chunks, vectors)
+    index = create_index_manifest(
+        config, store, fingerprint_documents(config), chunks, vectors, "embedding-model", "ingestion"
+    )
+    monkeypatch.setattr(generation, "validate_index", real_validate_index)
+    generate(state)
+    sidecar = json.loads(state.output.with_name("generation.provenance.json").read_text(encoding="utf-8"))
+    assert sidecar["index"]["index_fingerprint"] == index.index_fingerprint
+    store.collection.update(ids=["1"], embeddings=[[0.9, 0.2, 0.3]])
+    set_config(state, "generation", resume=True)
+    with pytest.raises(ValueError, match="Index contents"):
+        generate(state)
+    evaluate(state)
+    summary = json.loads(state.summary.read_text(encoding="utf-8"))
+    assert summary["dataset_provenance"]["index"]["index_fingerprint"] == index.index_fingerprint
+
+
+def test_generation_rejects_missing_index_before_rag_execution(setup_run, monkeypatch):
+    state = setup_run
+    monkeypatch.setattr(generation, "validate_index", real_validate_index)
+    with pytest.raises(ValueError, match="Index manifest is missing"):
+        generate(state)
+    assert state.generated == []
+    assert not state.output.exists()
+
+
+def test_generation_telemetry_failure_stops_admitting_work(setup_run, monkeypatch):
+    from utils.execution_context import current_context
+    from utils.telemetry import TelemetryError, TelemetryRun
+
+    state = setup_run
+    set_config(state, "generation", concurrency=2)
+    barrier = threading.Barrier(2)
+    release = threading.Event()
+    started = []
+    original_record = TelemetryRun.record
+
+    class Rag:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            state.rag_closed += 1
+
+        def answer(self, question):
+            started.append(question)
+            barrier.wait(timeout=10)
+            if question == "question 2":
+                assert release.wait(10)
+            return SimpleNamespace(response="answer", retrieved_contexts=[], retrieved_chunk_ids=[])
+
+    def fail_record(run, event, **fields):
+        context = current_context.get()
+        if event == "sample" and context.sample_id == "sample-1":
+            run._failed = True
+            release.set()
+            raise TelemetryError("synthetic persistence failure")
+        return original_record(run, event, **fields)
+
+    monkeypatch.setattr(generation, "build_rag_pipeline", lambda _config: Rag())
+    monkeypatch.setattr(TelemetryRun, "record", fail_record)
+    with pytest.raises(TelemetryError):
+        generate(state)
+    assert set(started) == {"question 1", "question 2"}
+    assert state.rag_closed == 1
+    assert_checkpoint_unlocked(state.output)
 
 
 def test_scoring_already_interrupted_creates_resumable_empty_checkpoint(setup_run):
@@ -1269,6 +1477,78 @@ def test_scoring_already_interrupted_creates_resumable_empty_checkpoint(setup_ru
     set_config(state, "scoring", resume=True)
     evaluate(state)
     assert len(records(state.results)) == 3
+
+
+@pytest.mark.parametrize("pipeline", ["generation", "scoring"])
+@pytest.mark.parametrize("initial_status", ["failed", "interrupted"])
+@pytest.mark.parametrize("retain_telemetry", [False, True])
+def test_resume_failed_or_interrupted_without_successful_samples_tracks_history(
+    setup_run, pipeline, initial_status, retain_telemetry
+):
+    state = setup_run
+    set_config(state, "generation", sample_limit=1)
+    if pipeline == "scoring":
+        generate(state)
+
+    if initial_status == "failed":
+        if pipeline == "generation":
+            state.fail_generation.add("question 1")
+        else:
+            state.fail_scoring.add("sample-1")
+        with pytest.raises(RuntimeError):
+            generate(state) if pipeline == "generation" else evaluate(state)
+    else:
+        shutdown = ShutdownCoordinator()
+        shutdown.request(signal.SIGINT)
+        with pytest.raises(ShutdownInterrupted):
+            if pipeline == "generation":
+                generation.generate_evaluation_dataset(str(state.config_path), shutdown=shutdown)
+            else:
+                asyncio.run(scoring.run_evaluation(str(state.config_path), shutdown=shutdown))
+
+    output = state.output if pipeline == "generation" else state.results
+    telemetry_path = output.with_name(output.stem + ".telemetry.jsonl")
+    if not retain_telemetry:
+        for path in (
+            telemetry_path,
+            telemetry_path.with_name(telemetry_path.stem + ".manifest.json"),
+            telemetry_path.with_name(telemetry_path.stem + ".summary.json"),
+        ):
+            path.unlink()
+
+    set_config(state, pipeline, resume=True)
+    state.fail_generation.clear()
+    state.fail_scoring.clear()
+    generate(state) if pipeline == "generation" else evaluate(state)
+
+    summary = json.loads(
+        telemetry_path.with_name(telemetry_path.stem + ".summary.json").read_text(encoding="utf-8")
+    )
+    assert summary["history_complete"] is retain_telemetry
+    assert summary["totals"]["usage_complete"] is retain_telemetry
+    assert summary["totals"]["cost_complete"] is retain_telemetry
+    assert summary["totals"]["cost_usd"] == ("0" if retain_telemetry else None)
+    assert summary["executions"][summary["execution_id"]]["resumed"]
+
+
+def test_scoring_resume_detects_missing_failed_sample_event(setup_run):
+    state = setup_run
+    set_config(state, "generation", sample_limit=1)
+    generate(state)
+    state.fail_scoring.add("sample-1")
+    with pytest.raises(RuntimeError):
+        evaluate(state)
+    path = state.results.with_name("scoring.telemetry.jsonl")
+    write_jsonl(path, [record for record in records(path) if record["event"] != "sample"])
+    set_config(state, "scoring", resume=True)
+    state.fail_scoring.clear()
+    evaluate(state)
+    summary = json.loads(path.with_name("scoring.telemetry.summary.json").read_text(
+        encoding="utf-8"
+    ))
+    assert not summary["history_complete"]
+    assert not summary["totals"]["cost_complete"]
+    assert summary["totals"]["cost_usd"] is None
 
 
 def test_scoring_signal_during_final_reporting_updates_summary(setup_run, monkeypatch):

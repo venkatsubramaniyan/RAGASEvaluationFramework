@@ -1,13 +1,12 @@
 import json
 import threading
 
-import httpx
-
 from openai import OpenAI, AsyncOpenAI
 
 from config.reliability_schemas import APIReliabilityConfig
 from utils.api_request_hooks import APIRequestHooks
 from utils.api_response_hooks import APIResponseHooks
+from utils.api_telemetry import TelemetryHTTPClient, AsyncTelemetryHTTPClient
 from utils.config_loader import load_config
 from utils.rate_limiter import SlidingWindowRateLimiter
 
@@ -54,7 +53,7 @@ class OpenAIClientFactory:
 
     def create_sync_client(self) -> OpenAI:
 
-        http_client = httpx.Client(
+        http_client = TelemetryHTTPClient(
             event_hooks={
                 "request": [self.hooks.before_request],
                 "response": [
@@ -75,7 +74,7 @@ class OpenAIClientFactory:
 
     async def create_async_client(self) -> AsyncOpenAI:
 
-        http_client = httpx.AsyncClient(
+        http_client = AsyncTelemetryHTTPClient(
             event_hooks={
                 "request": [self.hooks.before_request_async],
                 "response": [

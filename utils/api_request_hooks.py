@@ -1,8 +1,10 @@
 import json
+import time
 
 import httpx
 
 from config.reliability_schemas import TimeoutConfig
+from utils.execution_context import current_http_attempt
 from utils.rate_limiter import SlidingWindowRateLimiter
 from utils.token_estimator import estimate_request_tokens
 
@@ -87,10 +89,13 @@ class APIRequestHooks:
                 self.timeouts.generation_seconds,
             )
 
-            self.rate_limiter.acquire(
-                model,
-                estimated_tokens,
-            )
+            attempt = current_http_attempt.get()
+            start = time.perf_counter() if attempt is not None else None
+            try:
+                self.rate_limiter.acquire(model, estimated_tokens)
+            finally:
+                if attempt is not None:
+                    attempt["rate_limiter_wait_seconds"] = time.perf_counter() - start
 
     async def before_request_async(
         self,
@@ -107,7 +112,10 @@ class APIRequestHooks:
                 self.timeouts.judge_seconds,
             )
 
-            await self.rate_limiter.acquire_async(
-                model,
-                estimated_tokens,
-            )
+            attempt = current_http_attempt.get()
+            start = time.perf_counter() if attempt is not None else None
+            try:
+                await self.rate_limiter.acquire_async(model, estimated_tokens)
+            finally:
+                if attempt is not None:
+                    attempt["rate_limiter_wait_seconds"] = time.perf_counter() - start

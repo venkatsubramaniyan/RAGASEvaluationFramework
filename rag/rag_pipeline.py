@@ -6,6 +6,7 @@ from openai import OpenAI
 from rag.retriever import Retriever
 from rag.generator import ResponseGenerator
 from rag.schemas import RAGResponse
+from utils.execution_context import execution_scope
 
 
 logger = logging.getLogger(__name__)
@@ -44,14 +45,16 @@ class RAGPipeline:
 
         start = time.perf_counter()
 
-        contexts, chunk_ids = (
-            self.retriever.retrieve(question)
-        )
+        with execution_scope(operation="retrieval"):
+            contexts, chunk_ids = (
+                self.retriever.retrieve(question)
+            )
 
-        response = self.generator.generate(
-            question=question,
-            contexts=contexts,
-        )
+        with execution_scope(operation="generation"):
+            response = self.generator.generate(
+                question=question,
+                contexts=contexts,
+            )
 
         logger.debug(
             "RAG answer completed: %s contexts, %.3f seconds",

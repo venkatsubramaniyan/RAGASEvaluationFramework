@@ -11,6 +11,160 @@ API reliability settings are in `config/api_reliability.yaml`.
 - Centralized endpoint timeouts override individual request timeout settings.
   HTTP timeouts are not end-to-end execution deadlines.
 
+## Execution telemetry and estimated cost
+
+Dataset generation and scoring write `<run_id>.telemetry.jsonl`,
+`<run_id>.telemetry.manifest.json`, `<run_id>.telemetry.summary.json`, and
+`<run_id>.telemetry.lock` beside their checkpoints. Ingestion writes the same
+artifacts under `logs/telemetry/` with a generated run ID. The JSONL event
+schema and summary schema are versioned. Events are flushed as they occur;
+the summary is atomically refreshed at execution start and completion. A
+`running` summary is not a final total. Keep these files together when
+resuming or retaining a run.
+
+Each execution has a new execution ID, including on resume. Sample and metric
+events record status, duration and, for completed metrics, scores. HTTP events
+contain sample/metric attribution, a logical call ID, SDK request ID, individual
+HTTP attempt ID, endpoint, model, status, safe failure category, duration,
+limiter acquisition time, optional provider request ID, provider usage, and
+the pricing configuration identity. Judge calls also have start and finish
+events with status, including calls that fail or are cancelled before HTTP
+dispatch. Such calls have no HTTP attempts and cannot be attributed to a model
+from an HTTP request. The SDK retry index distinguishes HTTP
+retries from multiple SDK requests within one Instructor logical judge call.
+Retrieval, generation, judge and scoring embedding consumption can be separated
+by their component and operation fields. Worker threads receive separate copies
+of the execution context; asynchronous tasks inherit scoped contexts.
+
+The summary groups totals by model, execution attempt, sample, metric and
+component, with per-sample/metric executions and logical-call-to-HTTP-attempt
+links. For example, a sanitized event can look like:
+
+```json
+{"event":"http_attempt","sample_id":"sample-1","metric":"faithfulness",
+ "logical_call_id":"<id>","sdk_request_id":"<id>","http_attempt_id":"<id>",
+ "endpoint":"/chat/completions","model":"gpt-4o","status_code":200,
+ "usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,
+          "cached_input_tokens":4,"reasoning_tokens":2},
+ "cost":"0.00007","pricing_id":"<sha256>"}
+```
+
+`input_tokens`, `output_tokens`, and `total_tokens` are provider-reported,
+not rate-limit estimates. Cached input is a subset of input and reasoning
+tokens are a subset of output; neither is added again. Unknown provider usage
+is `null`, and aggregate completeness flags distinguish known subtotals from
+complete totals. Failed requests, cancelled requests, and earlier attempts
+remain in the event stream and aggregates. If earlier checkpoint results have
+no matching successful or failed sample telemetry, a resumed checkpoint has no
+prior telemetry execution, an incomplete JSONL tail is recovered, or a previous
+execution has no finish event, historical usage and cost are marked incomplete.
+Known recorded usage and cost remain available as subtotals.
+
+`config/model_pricing.yaml` is a validated, USD per-million-token price table
+with input, cached-input and output rates for each model, including embeddings.
+Version `2026-12-01` contains standard API token prices verified on that date
+against [OpenAI's pricing page](https://developers.openai.com/api/docs/pricing).
+Embedding pricing is a flat input-token rate: its required cached-input field
+equals the input rate and its output field is zero because the embeddings
+endpoint has no output tokens. These are schema representations, not separate
+published cached-input or output rates. Update the version when prices change.
+For configured rates, estimated cost is `(uncached input * input rate + cached
+input * cached rate + output * output rate) / 1,000,000`. Missing prices,
+missing usage, or unknown cached tokens when the input rates differ produce
+unknown (`null`) cost, not zero. Each HTTP event retains the SHA-256 identity of
+the pricing configuration used for it; changing prices does not reprice old
+events. Costs are estimates for standard token pricing, not invoices; other
+service tiers, discounts, tools and non-token charges are not modeled.
+
+Events intentionally exclude prompts, retrieved contexts, responses, request
+headers and exception messages. Model names, run IDs, sample IDs, metric names
+and provider request IDs in the recognized `req_` plus 32 lowercase hexadecimal
+format are retained as operational metadata; other request-ID formats are
+omitted. Do
+not put credentials or sensitive content in those identifiers. These artifacts
+are not an absolute guarantee against sensitive metadata, so restrict access
+and apply an appropriate retention policy. Streaming response bodies do not
+currently provide usage to the interceptor and are marked incomplete. A
+telemetry write/finalization failure is surfaced as an execution failure; do
+not treat a stale summary as complete. Telemetry uses local filesystem locking
+and is not a distributed collector.
+
+## Index compatibility and provenance
+
+Successful ingestion writes a versioned manifest under
+`<vector_store.persist_directory>/index_manifests/<sha256-of-collection-name>.json`.
+It is created atomically only after the stored collection is checked against the
+ingested chunks and embeddings. A failed ingestion can leave an incomplete
+collection, but it does not establish a trusted manifest; use a new collection.
+Example, with hashes shortened for illustration:
+
+```json
+{
+  "schema_version": 1,
+  "collection_name": "documents-500",
+  "collection_id": "<chroma-collection-uuid>",
+  "source_documents": [{"name": "document.pdf", "sha256": "<sha256>"}],
+  "embedding_model": "text-embedding-3-small",
+  "embedding_dimensions": 1536,
+  "chunking": {"chunk_size": 500, "chunk_overlap": 50, "encoding": "cl100k_base"},
+  "distance_metric": "cosine",
+  "indexed_chunk_count": 120,
+  "indexed_content_sha256": "<sha256>",
+  "index_fingerprint": "<sha256>",
+  "created_at": "2026-12-01T00:00:00Z",
+  "ingestion_run_id": "<run-id>"
+}
+```
+
+The content digest covers sorted chunk IDs, indexed text, all metadata and
+the actual stored float32 embeddings. The index fingerprint additionally binds
+the collection UUID, document hashes, model, dimensions, chunking, distance
+metric and count. Ingestion compares stored embeddings to the submitted
+vectors with floating-point tolerance because Chroma's cosine storage can
+round them; subsequent compatibility checks fingerprint the stored values
+exactly. Document names and hashes are retained as operational metadata.
+
+Before dataset generation, the framework validates the manifest, current PDF
+bytes, model name, chunking, actual collection identity, distance metric,
+dimensions, count and stored contents. No embedding request is made for this
+check. Index validation is point-in-time: do not modify the collection or
+source documents during generation. The configuration has no independently
+declared model dimension; a provider silently changing dimensions for the same
+model cannot be detected without a new embedding request.
+
+The generation checkpoint binds the index fingerprint. A completed dataset
+also has `<run_id>.provenance.json`, bound to the dataset's SHA-256, with the
+index manifest and retrieved chunk-to-document/page attribution. Scoring
+copies this provenance into its run metadata and summary without opening the
+current index. Datasets without a sidecar can still be scored, but their index
+provenance is unknown. A malformed or mismatched sidecar is rejected. Run IDs
+in checkpoint and telemetry artifacts allow dashboard consumers to associate
+ingestion, generation and scoring runs.
+
+Changing Top K or the judge does not invalidate an index. A Top K change does
+change the generation checkpoint identity and requires a new generation run;
+changing the judge requires a new scoring run. Use separate collections for
+different chunk sizes, overlaps, tokenizers or embedding models.
+
+### Legacy indexes and explicit rebuild
+
+An existing collection without a verified manifest is not automatically
+trusted or backfilled. Existing generation checkpoints without an index
+fingerprint cannot be resumed safely. Preserve the old collection and create a
+new one; ingestion uses the configured embedding service and incurs API usage:
+
+```powershell
+Copy-Item .\config\rag.yaml .\config\rag-new-index.yaml
+# Edit the copy: choose a new vector_store.collection_name and desired chunking.
+uv run python -m pipelines.ingest_documents --config .\config\rag-new-index.yaml
+```
+
+Point `rag_config_path` in the evaluation configuration at the new file, set a
+new `generation.run_id` with `resume: false`, and run dataset generation.
+For 500- and 1000-token experiments, repeat with distinct config copies and
+collection names. No automatic deletion or rebuilding of old collections is
+performed.
+
 ## Checkpoints and resume
 
 Both pipelines use local JSONL checkpoints with a versioned JSON manifest:
@@ -68,10 +222,9 @@ record is saved as `<run_id>.jsonl.partial-<unique-id>` before repair;
 malformed complete records and duplicate or unexpected IDs are rejected.
 Manifests and summaries are replaced atomically. Use a local filesystem whose
 locking and atomic-replacement semantics are supported; distributed or network
-filesystem coordination is not provided. The collection identity is its
-configured location and name, not a fingerprint of its contents: do not modify
-or rebuild a collection between attempts. Likewise, code or dependency changes
-are not fingerprinted and may change results. Checkpoints and preserved partial
+filesystem coordination is not provided. Do not modify or rebuild a collection
+between attempts. Code or dependency changes are not fingerprinted and may
+change results. Checkpoints and preserved partial
 records can contain dataset content and should be protected accordingly.
 
 ## Graceful shutdown

@@ -149,6 +149,65 @@ def test_sync_factory_requests_and_cleanup(scenario, count, error):
     assert attempts == [factory.config.timeouts.embedding_seconds] * count
 
 
+@pytest.mark.parametrize("scenario,exception,failure", [
+    ("timeout", openai.APITimeoutError, "timeout"),
+    ("network", openai.APIConnectionError, "network_error"),
+])
+def test_telemetry_records_http_retries_and_transport_failures(
+    tmp_path, scenario, exception, failure
+):
+    from utils.execution_context import execution_scope
+    from utils.telemetry import telemetry_run
+
+    factory = OpenAIClientFactory()
+    attempts = []
+    path = tmp_path / "run.jsonl"
+    with telemetry_run(path, "dataset_generation", "run") as run:
+        with execution_scope(sample_id="sample-1", sample_attempt_id="attempt-1"):
+            client = sync_client(factory, response_handler("server", attempts))
+            with client:
+                client.embeddings.create(model=MODEL, input="private synthetic prompt")
+        with execution_scope(sample_id="sample-2", sample_attempt_id="attempt-2"):
+            client = sync_client(factory, response_handler(scenario, []))
+            with client, pytest.raises(exception):
+                client.embeddings.create(model=MODEL, input="private synthetic prompt")
+    summary = __import__("json").loads(run.summary_path.read_text(encoding="utf-8"))
+    assert summary["totals"]["http_attempts"] == 8
+    assert summary["totals"]["http_retries"] == 6
+    assert summary["totals"]["embedding_calls"] == 2
+    assert summary["totals"]["input_tokens"] == 1
+    assert not summary["totals"]["usage_complete"]
+    assert [item["failure"] for item in summary["http_attempts"][-4:]] == [failure] * 4
+    assert "private synthetic prompt" not in path.read_text(encoding="utf-8")
+
+
+def test_responses_sdk_provider_usage_is_recorded(tmp_path):
+    import json
+    from utils.telemetry import telemetry_run
+
+    factory = OpenAIClientFactory()
+    client = sync_client(factory, lambda _request: httpx.Response(200, json={
+        "id": "response-id", "object": "response", "created_at": 0, "status": "completed",
+        "model": "gpt-4o", "output": [],
+        "usage": {
+            "input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+            "input_tokens_details": {"cached_tokens": 4},
+            "output_tokens_details": {"reasoning_tokens": 2},
+        },
+    }, headers={"x-request-id": "req_0123456789abcdef0123456789abcdef"}))
+    with telemetry_run(tmp_path / "run.jsonl", "dataset_generation", "run") as run:
+        with client:
+            client.responses.create(model="gpt-4o", input="private response input")
+    summary = json.loads(run.summary_path.read_text(encoding="utf-8"))
+    assert summary["totals"]["input_tokens"] == 10
+    assert summary["totals"]["output_tokens"] == 5
+    assert summary["totals"]["total_tokens"] == 15
+    assert summary["totals"]["cached_input_tokens"] == 4
+    assert summary["totals"]["reasoning_tokens"] == 2
+    assert summary["http_attempts"][0]["provider_request_id"] == "req_0123456789abcdef0123456789abcdef"
+    assert "private response input" not in (tmp_path / "run.jsonl").read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize(
     "scenario,count,error",
     [
@@ -378,6 +437,53 @@ async def create_judge(monkeypatch, factory, handler):
     )
     judge, embeddings, client = await judge_module.build_judge(settings)
     return judge, embeddings, client
+
+
+def test_telemetry_groups_instructor_and_sdk_retries(tmp_path, monkeypatch):
+    import json
+    from utils.execution_context import execution_scope
+    from utils.telemetry import telemetry_run
+
+    async def verify():
+        factory = OpenAIClientFactory()
+        attempts = []
+
+        def respond(request):
+            attempts.append(1)
+            if len(attempts) in (1, 3):
+                return httpx.Response(503, json={"error": {"message": "private error"}})
+            return completion_response(len(attempts) == 4)
+
+        with telemetry_run(tmp_path / "run.jsonl", "evaluation_scoring", "run") as run:
+            with execution_scope(sample_id="s", sample_attempt_id="a", metric="faithfulness"):
+                judge, _, client = await create_judge(monkeypatch, factory, respond)
+                try:
+                    result = await judge.agenerate("private prompt", StructuredResult)
+                    assert result.value == 7
+                finally:
+                    await client.close()
+        summary = json.loads(run.summary_path.read_text(encoding="utf-8"))
+        totals = summary["samples"]["s"]["metrics"]["faithfulness"]["totals"]
+        assert totals["logical_llm_calls"] == 1
+        assert totals["http_attempts"] == 4
+        assert totals["http_retries"] == 2
+        assert totals["structured_output_retries"] == 1
+        assert totals["input_tokens"] == 2
+        assert totals["output_tokens"] == 2
+        assert len({item["logical_call_id"] for item in summary["http_attempts"]}) == 1
+        events = [json.loads(line) for line in (tmp_path / "run.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()]
+        calls = [item for item in events if item["event"].startswith("logical_call_")]
+        assert [item["event"] for item in calls] == [
+            "logical_call_started", "logical_call_finished",
+        ]
+        assert calls[1]["status"] == "completed"
+        assert calls[0]["logical_call_id"] == calls[1]["logical_call_id"]
+        assert calls[0]["logical_call_id"] == summary["http_attempts"][0]["logical_call_id"]
+        assert "private prompt" not in (tmp_path / "run.jsonl").read_text(encoding="utf-8")
+
+    asyncio.run(verify())
 
 
 @pytest.mark.parametrize("combined,expected", [(False, 4), (True, 16)])

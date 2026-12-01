@@ -6,7 +6,9 @@ from ragas.embeddings import embedding_factory
 
 from config.schemas import ScoringConfig
 from utils.config_loader import resolve_path
+from utils.execution_context import current_context
 from utils.openai_client_factory import OpenAIClientFactory
+from utils.telemetry_judge import TelemetryJudge
 
 
 async def build_judge(config: ScoringConfig):
@@ -31,6 +33,9 @@ async def build_judge(config: ScoringConfig):
             model=embedding_model,
             client=client,
         )
+
+        if current_context.get() is not None:
+            judge = TelemetryJudge(judge)
 
         return judge, embeddings, client
 

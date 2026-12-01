@@ -10,18 +10,39 @@ from rag.chunker import chunk_documents
 from rag.embedding import EmbeddingService
 from rag.vector_store import VectorStore
 from utils.config_loader import load_config, resolve_path
+from utils.index_manifest import create_index_manifest, fingerprint_documents, manifest_path
 from utils.logger import setup_logging
 from utils.openai_client_factory import OpenAIClientFactory
+from utils.telemetry import new_id, telemetry_run
 
 
 logger = logging.getLogger(__name__)
 
 
 def ingest_documents(config_path: str) -> None:
+    run_id = new_id()
+    path = resolve_path("logs") / "telemetry" / f"ingestion-{run_id}.jsonl"
+    created_manifest = None
+    try:
+        with telemetry_run(path, "ingestion", run_id):
+            config, vector_store, documents, chunks, embeddings, model = _ingest_documents(config_path)
+            create_index_manifest(config, vector_store, documents, chunks, embeddings, model, run_id)
+            created_manifest = manifest_path(config)
+            logger.info("Document ingestion: PASSED")
+    except BaseException:
+        if created_manifest is not None:
+            created_manifest.unlink(missing_ok=True)
+        raise
+
+
+def _ingest_documents(config_path: str):
 
     load_dotenv(resolve_path(".env"))
 
     config = load_config(config_path, RAGConfig)
+    if manifest_path(config).exists():
+        raise ValueError("An index manifest already exists; use a new collection for ingestion.")
+    source_documents = fingerprint_documents(config)
 
     logger.info("Starting document ingestion")
 
@@ -52,9 +73,10 @@ def ingest_documents(config_path: str) -> None:
                 "Use a new collection for fresh ingestion."
             )
 
+        embedding_model = os.environ["EMBEDDING_MODEL"]
         embedding_service = EmbeddingService(
             client=client,
-            model=os.environ["EMBEDDING_MODEL"],
+            model=embedding_model,
             batch_size=config.embedding.batch_size,
         )
 
@@ -72,7 +94,7 @@ def ingest_documents(config_path: str) -> None:
             raise RuntimeError("Stored chunk count mismatch")
 
         logger.info("Chunks persisted: %s", stored_count)
-        logger.info("Document ingestion: PASSED")
+        return config, vector_store, source_documents, chunks, embeddings, embedding_model
 
 
 if __name__ == "__main__":

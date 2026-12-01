@@ -1,0 +1,23 @@
+# OpenAI standard API token prices, verified 2026-12-01.
+# Source: https://developers.openai.com/api/docs/pricing
+version: "2026-12-01"
+currency: USD
+models:
+  text-embedding-3-small:
+    input_per_million: "0.02"
+    # Embeddings have one flat input rate and no output-token pricing.
+    # These required fields encode the flat rate; they are not separate published rates.
+    cached_input_per_million: "0.02"
+    output_per_million: "0"
+  gpt-4o-mini:
+    input_per_million: "0.15"
+    cached_input_per_million: "0.075"
+    output_per_million: "0.60"
+  gpt-4o:
+    input_per_million: "2.50"
+    cached_input_per_million: "1.25"
+    output_per_million: "10.00"
+  gpt-5:
+    input_per_million: "1.25"
+    cached_input_per_million: "0.125"
+    output_per_million: "10.00"

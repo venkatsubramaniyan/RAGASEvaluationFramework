@@ -7,6 +7,8 @@ import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
+from functools import partial
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -18,8 +20,12 @@ from rag.factory import build_rag_pipeline
 from utils.config_loader import load_config, resolve_path
 from utils.checkpoint import RunCheckpoint
 from utils.dataset_loader import load_jsonl
+from utils.dataset_provenance import provenance_path, write_provenance
+from utils.execution_context import execution_scope
 from utils.logger import setup_logging
+from utils.index_manifest import validate_index
 from utils.shutdown import ShutdownCoordinator, ShutdownInterrupted
+from utils.telemetry import TelemetryError, new_id, telemetry_run
 
 
 logger = logging.getLogger(__name__)
@@ -90,6 +96,7 @@ def _generate_evaluation_dataset(config_path: str, shutdown: ShutdownCoordinator
     prompt = resolve_path(rag_config.generation.prompt_path).read_text(encoding="utf-8").strip()
     if not prompt:
         raise ValueError("Generation prompt cannot be empty")
+    index, index_sources = validate_index(rag_config, os.environ["EMBEDDING_MODEL"])
     manifest = {
         "schema_version": 1,
         "run_id": settings.run_id,
@@ -109,12 +116,17 @@ def _generate_evaluation_dataset(config_path: str, shutdown: ShutdownCoordinator
                 "persist_directory": str(resolve_path(rag_config.vector_store.persist_directory)),
                 "collection_name": rag_config.vector_store.collection_name,
                 "distance_metric": rag_config.vector_store.distance_metric,
+                "index_fingerprint": index.index_fingerprint,
             },
             "prompt_hash": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
         },
     }
     output_path = resolve_path(settings.output_directory) / f"{settings.run_id}.jsonl"
-    with RunCheckpoint(output_path, manifest, settings.resume) as checkpoint:
+    telemetry_path = output_path.with_name(output_path.stem + ".telemetry.jsonl")
+    with (RunCheckpoint(output_path, manifest, settings.resume,
+                        (provenance_path(output_path),)) as checkpoint,
+          telemetry_run(telemetry_path, "dataset_generation", settings.run_id,
+                        settings.resume, checkpoint_resumed=checkpoint.is_resume) as telemetry):
         completed = {}
         for record in checkpoint.read_records():
             try:
@@ -131,6 +143,7 @@ def _generate_evaluation_dataset(config_path: str, shutdown: ShutdownCoordinator
             completed[sample.test_id] = sample.model_dump(mode="json")
 
         checkpoint.prepare_append()
+        telemetry.check_checkpoint_history(completed)
         previous = len(completed)
         sample_ids = [sample.test_id for sample in golden_samples]
         logger.info("Run: %s | Mode: %s", settings.run_id, "resume" if checkpoint.is_resume else "new")
@@ -139,6 +152,7 @@ def _generate_evaluation_dataset(config_path: str, shutdown: ShutdownCoordinator
         if len(completed) == len(golden_samples):
             _order_checkpoint(output_path, completed, sample_ids)
             shutdown.raise_if_requested()
+            write_provenance(output_path, settings.run_id, index, index_sources, completed)
             logger.info("Newly completed: 0 | Failed: 0 | Status: completed | Duration: %.3f seconds",
                         time.perf_counter() - start_time)
             return
@@ -163,17 +177,25 @@ def _generate_evaluation_dataset(config_path: str, shutdown: ShutdownCoordinator
                 def generate_one(sample):
                     if failure_seen.is_set() or shutdown.requested:
                         return None
-                    try:
-                        result = rag.answer(sample.user_input)
-                        return EvaluationSample(
-                            **sample.model_dump(),
-                            response=result.response,
-                            retrieved_contexts=result.retrieved_contexts,
-                            retrieved_chunk_ids=result.retrieved_chunk_ids,
-                        )
-                    except BaseException:
-                        failure_seen.set()
-                        raise
+                    with execution_scope(sample_id=sample.test_id, sample_attempt_id=new_id()):
+                        sample_start = time.perf_counter()
+                        try:
+                            result = rag.answer(sample.user_input)
+                            output = EvaluationSample(
+                                **sample.model_dump(),
+                                response=result.response,
+                                retrieved_contexts=result.retrieved_contexts,
+                                retrieved_chunk_ids=result.retrieved_chunk_ids,
+                            )
+                            telemetry.record("sample", status="completed",
+                                             duration_seconds=time.perf_counter() - sample_start)
+                            return output
+                        except BaseException as exc:
+                            failure_seen.set()
+                            if not isinstance(exc, TelemetryError):
+                                telemetry.record("sample", status="failed",
+                                                 duration_seconds=time.perf_counter() - sample_start)
+                            raise
 
                 def persist(sample):
                     nonlocal newly_completed, checkpoint_write_failed
@@ -214,7 +236,8 @@ def _generate_evaluation_dataset(config_path: str, shutdown: ShutdownCoordinator
                                     sample = next(pending, None)
                                     if sample is None:
                                         break
-                                    active.add(executor.submit(generate_one, sample))
+                                    context = copy_context()
+                                    active.add(executor.submit(partial(context.run, generate_one), sample))
 
                             try:
                                 schedule()
@@ -261,6 +284,7 @@ def _generate_evaluation_dataset(config_path: str, shutdown: ShutdownCoordinator
                         newly_completed, failed, time.perf_counter() - start_time)
             raise
         shutdown.raise_if_requested()
+        write_provenance(output_path, settings.run_id, index, index_sources, completed)
         logger.info("Newly completed: %s | Failed: 0 | Status: completed | Duration: %.3f seconds",
                     newly_completed, time.perf_counter() - start_time)
 
