@@ -3,7 +3,6 @@ import logging
 import os
 
 from dotenv import load_dotenv
-from openai import OpenAI
 
 from config.schemas import RAGConfig
 from rag.document_loader import load_documents
@@ -12,6 +11,7 @@ from rag.embedding import EmbeddingService
 from rag.vector_store import VectorStore
 from utils.config_loader import load_config, resolve_path
 from utils.logger import setup_logging
+from utils.openai_client_factory import OpenAIClientFactory
 
 
 logger = logging.getLogger(__name__)
@@ -25,55 +25,54 @@ def ingest_documents(config_path: str) -> None:
 
     logger.info("Starting document ingestion")
 
-    client = OpenAI(
-        timeout=config.api.timeout_seconds,
-        max_retries=config.api.max_retries,
-    )
+    client_factory = OpenAIClientFactory()
 
-    documents = load_documents(
-        resolve_path(config.documents_dir)
-    )
+    with client_factory.create_sync_client() as client:
 
-    chunks = chunk_documents(
-        documents,
-        config.chunking,
-    )
-
-    logger.info("Pages extracted: %s", len(documents))
-    logger.info("Chunks generated: %s", len(chunks))
-
-    vector_store = VectorStore(
-        config.vector_store,
-        create_if_missing=True,
-    )
-
-    if vector_store.count() > 0:
-        raise RuntimeError(
-            "Collection already contains documents. "
-            "Use a new collection for fresh ingestion."
+        documents = load_documents(
+            resolve_path(config.documents_dir)
         )
 
-    embedding_service = EmbeddingService(
-        client=client,
-        model=os.environ["EMBEDDING_MODEL"],
-        batch_size=config.embedding.batch_size,
-    )
+        chunks = chunk_documents(
+            documents,
+            config.chunking,
+        )
 
-    embeddings = embedding_service.embed_texts(
-        [chunk.text for chunk in chunks]
-    )
+        logger.info("Pages extracted: %s", len(documents))
+        logger.info("Chunks generated: %s", len(chunks))
 
-    logger.info("Embeddings generated: %s", len(embeddings))
+        vector_store = VectorStore(
+            config.vector_store,
+            create_if_missing=True,
+        )
 
-    vector_store.upsert_chunks(chunks, embeddings)
+        if vector_store.count() > 0:
+            raise RuntimeError(
+                "Collection already contains documents. "
+                "Use a new collection for fresh ingestion."
+            )
 
-    stored_count = vector_store.count()
+        embedding_service = EmbeddingService(
+            client=client,
+            model=os.environ["EMBEDDING_MODEL"],
+            batch_size=config.embedding.batch_size,
+        )
 
-    if stored_count != len(chunks):
-        raise RuntimeError("Stored chunk count mismatch")
+        embeddings = embedding_service.embed_texts(
+            [chunk.text for chunk in chunks]
+        )
 
-    logger.info("Chunks persisted: %s", stored_count)
-    logger.info("Document ingestion: PASSED")
+        logger.info("Embeddings generated: %s", len(embeddings))
+
+        vector_store.upsert_chunks(chunks, embeddings)
+
+        stored_count = vector_store.count()
+
+        if stored_count != len(chunks):
+            raise RuntimeError("Stored chunk count mismatch")
+
+        logger.info("Chunks persisted: %s", stored_count)
+        logger.info("Document ingestion: PASSED")
 
 
 if __name__ == "__main__":

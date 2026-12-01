@@ -71,13 +71,6 @@ class GenerationConfig(BaseModel):
     prompt_path: str = Field(min_length=1)
 
 
-class APIConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    timeout_seconds: PositiveInt
-    max_retries: int = Field(ge=0)
-
-
 class RAGConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -88,7 +81,6 @@ class RAGConfig(BaseModel):
     retrieval: RetrievalConfig
     embedding: EmbeddingConfig
     generation: GenerationConfig
-    api: APIConfig
 
 
 # Evaluation configuration
@@ -121,6 +113,8 @@ class ScoringConfig(BaseModel):
 
     input_path: str = Field(min_length=1)
     output_directory: str = Field(min_length=1)
+    run_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]+$")
+    resume: bool = False
 
     judge_model_env: str = Field(min_length=1)
     embedding_model_env: str = Field(min_length=1)
@@ -130,14 +124,14 @@ class ScoringConfig(BaseModel):
     sample_concurrency: PositiveInt
     metric_concurrency: PositiveInt
     max_concurrent_metric_tasks: PositiveInt
-
-    timeout_seconds: PositiveInt
-    max_retries: int = Field(ge=0)
+    shutdown_grace_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_metrics(self):
         if len(self.metrics) != len(set(self.metrics)):
             raise ValueError("Duplicate metrics configured")
+        if self.resume and self.run_id is None:
+            raise ValueError("Scoring resume requires a run ID")
         return self
 
 

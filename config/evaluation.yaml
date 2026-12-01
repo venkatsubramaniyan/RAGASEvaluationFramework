@@ -14,6 +14,8 @@ generation:
 scoring:
   input_path: data/evaluation_datasets/baseline_smoke.jsonl
   output_directory: reports/metrics
+  run_id: null
+  resume: false
 
   judge_model_env: JUDGE_MODEL_PRIMARY
   embedding_model_env: EMBEDDING_MODEL
@@ -28,6 +30,4 @@ scoring:
   sample_concurrency: 5
   metric_concurrency: 5
   max_concurrent_metric_tasks: 10
-
-  timeout_seconds: 180
-  max_retries: 3
+  shutdown_grace_seconds: 30

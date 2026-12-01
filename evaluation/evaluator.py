@@ -5,6 +5,7 @@ import time
 
 from config.schemas import ScoringConfig
 from evaluation.schemas import EvaluationSample
+from utils.exception_classification import classify_exception
 
 
 logger = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ class Evaluator:
                         logger.error(
                             "Metric %s failed: %s, %.3f seconds",
                             name if name in metric_inputs else "<unknown>",
-                            type(exc).__name__,
+                            classify_exception(exc),
                             time.perf_counter() - start,
                         )
                         raise

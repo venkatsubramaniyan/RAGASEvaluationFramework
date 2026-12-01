@@ -21,7 +21,3 @@ embedding:
 generation:
   max_output_tokens: 1000
   prompt_path: config/generation_prompt.txt
-
-api:
-  timeout_seconds: 120
-  max_retries: 3

@@ -1,19 +1,63 @@
 import argparse
+import hashlib
+import json
 import logging
+import os
+import tempfile
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 
-from config.schemas import DatasetConfig, EvaluationConfig
+from dotenv import load_dotenv
+from pydantic import ValidationError
+
+from config.schemas import DatasetConfig, EvaluationConfig, RAGConfig
 from evaluation.schemas import GoldenSample, EvaluationSample
 from rag.factory import build_rag_pipeline
 from utils.config_loader import load_config, resolve_path
+from utils.checkpoint import RunCheckpoint
 from utils.dataset_loader import load_jsonl
 from utils.logger import setup_logging
+from utils.shutdown import ShutdownCoordinator, ShutdownInterrupted
 
 
 logger = logging.getLogger(__name__)
 
 
-def generate_evaluation_dataset(config_path: str) -> None:
+def _order_checkpoint(path: Path, records: dict, sample_ids: list[str]) -> None:
+    ordered_ids = [sample_id for sample_id in sample_ids if sample_id in records]
+    if list(records) == ordered_ids:
+        return
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False
+        ) as file:
+            temporary = Path(file.name)
+            for sample_id in ordered_ids:
+                file.write(json.dumps(records[sample_id], ensure_ascii=False, allow_nan=False) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
 
+
+def generate_evaluation_dataset(
+    config_path: str, *, shutdown: ShutdownCoordinator | None = None
+) -> None:
+    if shutdown is not None:
+        _generate_evaluation_dataset(config_path, shutdown)
+    else:
+        with ShutdownCoordinator() as coordinator:
+            _generate_evaluation_dataset(config_path, coordinator)
+
+
+def _generate_evaluation_dataset(config_path: str, shutdown: ShutdownCoordinator) -> None:
+
+    start_time = time.perf_counter()
     config = load_config(config_path, EvaluationConfig)
     settings = config.generation
 
@@ -24,10 +68,12 @@ def generate_evaluation_dataset(config_path: str) -> None:
 
     dataset_settings = dataset_config.datasets[settings.split]
 
-    golden_samples = load_jsonl(
-        resolve_path(dataset_settings.path),
-        GoldenSample,
-    )
+    input_path = resolve_path(dataset_settings.path)
+    input_bytes = input_path.read_bytes()
+    golden_samples = load_jsonl(input_path, GoldenSample)
+    if input_path.read_bytes() != input_bytes:
+        raise ValueError("Input dataset changed while being loaded")
+    dataset_hash = hashlib.sha256(input_bytes).hexdigest()
 
     if len(golden_samples) != dataset_settings.expected_count:
         raise ValueError("Golden dataset count mismatch")
@@ -35,107 +81,188 @@ def generate_evaluation_dataset(config_path: str) -> None:
     if settings.sample_limit is not None:
         golden_samples = golden_samples[:settings.sample_limit]
 
-    output_directory = resolve_path(settings.output_directory)
-    output_directory.mkdir(parents=True, exist_ok=True)
+    expected_samples = {sample.test_id: sample for sample in golden_samples}
+    if len(expected_samples) != len(golden_samples):
+        raise ValueError("Input dataset contains duplicate sample IDs")
 
-    output_path = output_directory / f"{settings.run_id}.jsonl"
-
-    completed_ids = set()
-
-    logger.info("Dataset split: %s", settings.split)
-
-    if output_path.exists():
-        if not settings.resume:
-            raise FileExistsError(
-                f"Output already exists: {output_path}"
-            )
-
-        if output_path.stat().st_size > 0:
-            existing_samples = load_jsonl(
-                output_path,
-                EvaluationSample,
-            )
-
-            expected_samples = {
-                sample.test_id: sample
-                for sample in golden_samples
-            }
-
-            for sample in existing_samples:
-                original = expected_samples.get(sample.test_id)
-
-                if original is None:
-                    raise ValueError(
-                        f"Unexpected sample: {sample.test_id}"
-                    )
-
-                if sample.test_id in completed_ids:
-                    raise ValueError(
-                        f"Duplicate sample: {sample.test_id}"
-                    )
-
-                if sample.model_dump(
-                    include=set(GoldenSample.model_fields)
-                ) != original.model_dump():
-                    raise ValueError(
-                        f"Golden sample changed: {sample.test_id}"
-                    )
-
-                completed_ids.add(sample.test_id)
-
-    if settings.concurrency != 1:
-        raise ValueError(
-            "Only sequential execution is currently supported"
-        )
-
-    logger.info("Selected samples: %s", len(golden_samples))
-    logger.info("Previously completed: %s", len(completed_ids))
-
-    if len(completed_ids) == len(golden_samples):
-        logger.info("All samples already completed")
-        return
-
-    rag = build_rag_pipeline(config.rag_config_path)
-
-    with output_path.open("a", encoding="utf-8") as file:
-
-        for sample in golden_samples:
-
-            if sample.test_id in completed_ids:
-                continue
-
-            logger.debug("Processing dataset sample")
-
+    load_dotenv(resolve_path(".env"))
+    rag_config = load_config(config.rag_config_path, RAGConfig)
+    prompt = resolve_path(rag_config.generation.prompt_path).read_text(encoding="utf-8").strip()
+    if not prompt:
+        raise ValueError("Generation prompt cannot be empty")
+    manifest = {
+        "schema_version": 1,
+        "run_id": settings.run_id,
+        "pipeline": "dataset_generation",
+        "input_dataset_hash": dataset_hash,
+        "sample_ids": [sample.test_id for sample in golden_samples],
+        "split": settings.split,
+        "models": {
+            "embedding": os.environ["EMBEDDING_MODEL"],
+            "generation": os.environ["GENERATION_MODEL"],
+        },
+        "rag": {
+            "chunking": rag_config.chunking.model_dump(),
+            "retrieval": rag_config.retrieval.model_dump(),
+            "max_output_tokens": rag_config.generation.max_output_tokens,
+            "vector_collection": {
+                "persist_directory": str(resolve_path(rag_config.vector_store.persist_directory)),
+                "collection_name": rag_config.vector_store.collection_name,
+                "distance_metric": rag_config.vector_store.distance_metric,
+            },
+            "prompt_hash": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        },
+    }
+    output_path = resolve_path(settings.output_directory) / f"{settings.run_id}.jsonl"
+    with RunCheckpoint(output_path, manifest, settings.resume) as checkpoint:
+        completed = {}
+        for record in checkpoint.read_records():
             try:
-                result = rag.answer(sample.user_input)
+                sample = EvaluationSample.model_validate(record)
+            except ValidationError:
+                raise ValueError("Checkpoint contains an invalid dataset record") from None
+            original = expected_samples.get(sample.test_id)
+            if original is None:
+                raise ValueError("Checkpoint contains an unexpected sample ID")
+            if sample.test_id in completed:
+                raise ValueError("Checkpoint contains duplicate successful sample IDs")
+            if sample.model_dump(include=set(GoldenSample.model_fields)) != original.model_dump():
+                raise ValueError("Checkpoint sample does not match the input dataset")
+            completed[sample.test_id] = sample.model_dump(mode="json")
 
-                evaluation_sample = EvaluationSample(
-                    **sample.model_dump(),
-                    response=result.response,
-                    retrieved_contexts=result.retrieved_contexts,
-                    retrieved_chunk_ids=result.retrieved_chunk_ids,
-                )
+        checkpoint.prepare_append()
+        previous = len(completed)
+        sample_ids = [sample.test_id for sample in golden_samples]
+        logger.info("Run: %s | Mode: %s", settings.run_id, "resume" if checkpoint.is_resume else "new")
+        logger.info("Concurrency: %s | Selected: %s | Previously completed: %s | Remaining: %s",
+                    settings.concurrency, len(golden_samples), previous, len(golden_samples) - previous)
+        if len(completed) == len(golden_samples):
+            _order_checkpoint(output_path, completed, sample_ids)
+            shutdown.raise_if_requested()
+            logger.info("Newly completed: 0 | Failed: 0 | Status: completed | Duration: %.3f seconds",
+                        time.perf_counter() - start_time)
+            return
 
-                file.write(
-                    evaluation_sample.model_dump_json() + "\n"
-                )
+        newly_completed = 0
+        failed = 0
+        checkpoint_write_failed = False
+        try:
+            shutdown.raise_if_requested()
+            with build_rag_pipeline(config.rag_config_path) as rag:
+                pending = iter(sample for sample in golden_samples if sample.test_id not in completed)
+                failure_seen = threading.Event()
+                shutdown_logged = False
 
-                file.flush()
+                def observe_shutdown():
+                    nonlocal shutdown_logged
+                    if shutdown.requested and not shutdown_logged:
+                        logger.warning("Shutdown requested; finishing running dataset samples")
+                        shutdown_logged = True
+                    return shutdown.requested
 
-                completed_ids.add(sample.test_id)
+                def generate_one(sample):
+                    if failure_seen.is_set() or shutdown.requested:
+                        return None
+                    try:
+                        result = rag.answer(sample.user_input)
+                        return EvaluationSample(
+                            **sample.model_dump(),
+                            response=result.response,
+                            retrieved_contexts=result.retrieved_contexts,
+                            retrieved_chunk_ids=result.retrieved_chunk_ids,
+                        )
+                    except BaseException:
+                        failure_seen.set()
+                        raise
 
-                logger.info(
-                    "Completed: %s/%s",
-                    len(completed_ids),
-                    len(golden_samples),
-                )
+                def persist(sample):
+                    nonlocal newly_completed, checkpoint_write_failed
+                    record = sample.model_dump(mode="json")
+                    try:
+                        checkpoint.append(record)
+                    except BaseException:
+                        checkpoint_write_failed = True
+                        raise
+                    completed[sample.test_id] = record
+                    newly_completed += 1
+                    logger.info("Completed: %s/%s", len(completed), len(golden_samples))
 
-            except Exception:
-                logger.error("Dataset sample execution failed")
-                raise
+                try:
+                    if settings.concurrency == 1:
+                        for sample in pending:
+                            if observe_shutdown():
+                                break
+                            try:
+                                result = generate_one(sample)
+                                if result is None:
+                                    if observe_shutdown():
+                                        break
+                                    raise RuntimeError("Dataset sample was not executed")
+                                persist(result)
+                            except Exception:
+                                failed += 1
+                                logger.error("Dataset sample execution failed")
+                                raise
+                    else:
+                        first_error = None
+                        with ThreadPoolExecutor(max_workers=settings.concurrency) as executor:
+                            active = set()
 
-    logger.info("Evaluation dataset written")
-    logger.info("Evaluation dataset generation: PASSED")
+                            def schedule():
+                                while (len(active) < settings.concurrency
+                                       and not failure_seen.is_set() and not observe_shutdown()):
+                                    sample = next(pending, None)
+                                    if sample is None:
+                                        break
+                                    active.add(executor.submit(generate_one, sample))
+
+                            try:
+                                schedule()
+                                while active:
+                                    done, active = wait(active, timeout=0.1, return_when=FIRST_COMPLETED)
+                                    for future in done:
+                                        if future.cancelled():
+                                            continue
+                                        try:
+                                            sample = future.result()
+                                        except BaseException as exc:
+                                            failed += 1
+                                            logger.error("Dataset sample execution failed")
+                                            if first_error is None:
+                                                first_error = exc
+                                        else:
+                                            if sample is None:
+                                                continue
+                                            persist(sample)
+                                    if failure_seen.is_set() or observe_shutdown():
+                                        for future in active:
+                                            future.cancel()
+                                    else:
+                                        schedule()
+                            finally:
+                                for future in active:
+                                    future.cancel()
+                        if shutdown.requested:
+                            observe_shutdown()
+                            shutdown.raise_if_requested()
+                        if first_error is not None:
+                            raise first_error
+                    if observe_shutdown():
+                        shutdown.raise_if_requested()
+                finally:
+                    if not checkpoint_write_failed:
+                        _order_checkpoint(output_path, completed, sample_ids)
+        except ShutdownInterrupted:
+            logger.info("Newly completed: %s | Failed: %s | Status: interrupted | Duration: %.3f seconds",
+                        newly_completed, failed, time.perf_counter() - start_time)
+            raise
+        except BaseException:
+            logger.info("Newly completed: %s | Failed: %s | Status: failed | Duration: %.3f seconds",
+                        newly_completed, failed, time.perf_counter() - start_time)
+            raise
+        shutdown.raise_if_requested()
+        logger.info("Newly completed: %s | Failed: 0 | Status: completed | Duration: %.3f seconds",
+                    newly_completed, time.perf_counter() - start_time)
 
 
 if __name__ == "__main__":
@@ -153,6 +280,9 @@ if __name__ == "__main__":
 
     try:
         generate_evaluation_dataset(args.config)
+    except ShutdownInterrupted as exc:
+        logger.warning("Evaluation dataset generation interrupted")
+        raise SystemExit(exc.exit_code) from None
     except Exception:
         logger.exception("Evaluation dataset generation failed")
         raise SystemExit(1) from None

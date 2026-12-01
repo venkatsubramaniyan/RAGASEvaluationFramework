@@ -23,11 +23,12 @@ from rag.rag_pipeline import RAGPipeline
 from rag.retriever import Retriever
 from rag.schemas import DocumentChunk
 from rag.vector_store import VectorStore
+from utils.config_loader import PROJECT_ROOT
 from utils.dataset_loader import load_jsonl
 from utils.logger import setup_logging
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = PROJECT_ROOT
 
 
 class LoggingTests(unittest.TestCase):
@@ -120,7 +121,7 @@ class LoggingTests(unittest.TestCase):
     def test_application_namespaces_and_main_reach_both_handlers(self):
         names = (
             "main", "__main__", "evaluation", "evaluation.evaluator",
-            "pipelines.run_evaluation", "rag.retriever", "utils.verify_models",
+            "pipelines.run_evaluation", "rag.retriever", "utils.rate_limiter",
         )
         for index, name in enumerate(names):
             logging.getLogger(name).info("APP_MARKER_%s", index)
@@ -191,7 +192,6 @@ class LoggingTests(unittest.TestCase):
             "pipelines.generate_evaluation_dataset",
             "pipelines.ingest_documents",
             "pipelines.run_evaluation",
-            "utils.verify_models",
         )
         for module in modules:
             with self.subTest(module=module):
