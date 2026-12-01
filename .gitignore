@@ -36,3 +36,8 @@ reports/metrics/
 
 # Execution logs
 logs/
+
+# Local dashboard dependencies, builds, and exported evaluation data
+dashboard/node_modules/
+dashboard/dist/
+dashboard/public/data/
