@@ -1,4 +1,21 @@
-# API reliability
+# RAGAS Evaluation Framework
+
+## Source policy and golden datasets
+
+The golden datasets in `data/golden/` were prepared for educational RAG
+evaluation purposes using information from:
+
+- **Insurer:** The New India Assurance Co. Ltd.
+- **Document:** New India Mediclaim Policy.
+- **UIN:** NIAHLIP23187V052223.
+- **Official policy PDF:** [New India Mediclaim Policy](<https://www.newindia.co.in/assets/docs/know-more/health/new-india-mediclaim-policy/PolicyClauseNewIndiaMediclaimPolicy(NIAHLIP23187V052223).pdf>)
+- **Official terms and conditions:** [The New India Assurance Co. Ltd.](https://www.newindia.co.in/terms-and-conditions)
+
+The original policy PDF is not distributed through this repository. This
+project is independent and is not affiliated with or endorsed by The New India
+Assurance Co. Ltd.
+
+## API reliability
 
 API reliability settings are in `config/api_reliability.yaml`.
 
