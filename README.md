@@ -1,5 +1,184 @@
 # RAGAS Evaluation Framework
 
+## Project overview
+
+This repository is a reproducible evaluation framework for retrieval-augmented
+generation (RAG) over an insurance policy. It separates answer generation from
+evaluation, compares judges and controlled retrieval configurations, and keeps
+holdout results distinct from development results. The project emphasizes
+traceable datasets and indexes, resumable execution, offline verification, and
+transparent reporting rather than claiming benchmark-level or statistical
+superiority.
+
+The completed evaluation covers **35 development samples** and a separate
+**15-sample holdout**, five RAGAS metrics, GPT-4o/GPT-5 judge comparison, two
+controlled RAG experiments, and a frozen-baseline holdout run. The local
+quality-gate thresholds remain advisory, unapproved, and unenforced.
+
+### Engineering capabilities
+
+- Configuration-validated ingestion, generation, scoring, and orchestration.
+- Versioned index and dataset provenance, plus checkpoint/resume workflows.
+- Offline tests and network isolation for ordinary CI.
+- Component-level logs and telemetry for API attempts, tokens, estimated cost,
+  duration, retries, and completeness.
+- Three-level advisory quality gates and paired experiment comparisons.
+- A local React dashboard for exploring evaluation runs and their provenance.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    PDF["Policy PDF<br/>(local source)"] --> ING["Ingestion<br/>chunk + embed"]
+    ING --> IDX["Verified vector index<br/>manifest + fingerprint"]
+    GOLD["Golden development<br/>and holdout samples"] --> GEN["RAG generation<br/>retrieve + answer"]
+    IDX --> GEN
+    GEN --> DATA["Generated dataset<br/>checkpoint + provenance"]
+    DATA --> SCORE["RAGAS scoring<br/>five metrics"]
+    GOLD --> SCORE
+    GEN -. "API and execution events" .-> TEL["Telemetry<br/>usage, cost, duration"]
+    SCORE -. "API and execution events" .-> TEL
+    IDX -. "manifest" .-> EXPORT["Local dashboard exporter"]
+    DATA -. "local artifacts" .-> EXPORT
+    SCORE -. "scores and summaries" .-> EXPORT
+    TEL -. "sanitized telemetry" .-> EXPORT
+    EXPORT --> SNAP["Ignored local JSON snapshot"]
+    SNAP --> UI["React dashboard<br/>nine analytical views"]
+```
+
+Ingestion, generation, and scoring are separate operations. The dashboard
+consumes a local exported snapshot and does not call model APIs. Generated
+datasets, vector stores, telemetry, reports, logs, and dashboard snapshots are
+local artifacts and are excluded from Git.
+
+## Technology stack
+
+| Area | Technologies |
+| --- | --- |
+| Evaluation and orchestration | Python 3.13+, RAGAS, OpenAI Python SDK |
+| Retrieval and data | ChromaDB, tiktoken, PyPDF, NumPy |
+| Configuration and validation | Pydantic, PyYAML |
+| Python tests | pytest |
+| Dashboard | React 19, TypeScript, Vite, Recharts |
+| Frontend quality checks | Vitest, Testing Library, oxlint |
+| Dependency management and CI | uv, npm, GitHub Actions |
+
+## Repository map
+
+```text
+config/                 Versioned RAG, evaluation, telemetry, and gate settings
+data/golden/            Tracked development and holdout reference samples
+evaluation/             RAGAS evaluation and scoring support
+pipelines/              Ingestion, generation, scoring, and orchestration CLIs
+quality_gates/          Advisory gate evaluation
+rag/                    Retrieval, embedding, generation, and vector-store code
+telemetry/              Local execution and API-usage telemetry
+tests/                  Offline Python unit and integration tests
+utils/                  Validation, comparison, reporting, and export utilities
+dashboard/              React dashboard, tests, and package lockfile
+pyproject.toml, uv.lock Python dependency manifest and lockfile
+dashboard/package.json  Frontend dependency manifest
+dashboard/package-lock.json Frontend dependency lockfile
+.github/workflows/      GitHub Actions offline CI
+```
+
+## Quick start
+
+### Prerequisites and installation
+
+- Python 3.13 or newer and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+- [Node.js 22](https://nodejs.org/en/download) and npm for the dashboard (the
+  same Node major version used by CI).
+
+Install the locked Python and dashboard dependencies from the repository root:
+
+```powershell
+uv sync --locked --group dev
+npm --prefix dashboard ci
+```
+
+### Environment variables
+
+Model names are supplied through the process environment. For example, in
+PowerShell:
+
+```powershell
+$env:GENERATION_MODEL = "gpt-4o-mini"
+$env:EMBEDDING_MODEL = "text-embedding-3-small"
+$env:JUDGE_MODEL_GPT4O = "gpt-4o"
+$env:JUDGE_MODEL_GPT5 = "gpt-5"
+```
+
+Live API stages additionally require `OPENAI_API_KEY`; set it from a secure
+secret store in the process environment. The following is a placeholder, not
+a usable value:
+
+```powershell
+$env:OPENAI_API_KEY = "<set securely at runtime>"
+```
+
+Do not paste a real key into this README, source files, command transcripts,
+or committed environment files. The repository ignores `.env` files, but that
+is not a substitute for secure secret handling. Offline tests and
+configuration validation do not require an API key.
+
+### Offline verification
+
+```powershell
+uv run python -m utils.validate_configs
+uv run python -m pytest -m "not live"
+npm --prefix dashboard test
+npm --prefix dashboard run typecheck
+npm --prefix dashboard run lint
+npm --prefix dashboard run build
+```
+
+The default pytest configuration also deselects tests marked `live`. The
+offline suite uses the network guard; ordinary tests and CI must not make
+external model API calls.
+
+### Local dashboard
+
+The exporter reads local evaluation artifacts and writes an ignored snapshot.
+Export and start the dashboard from the repository root:
+
+```powershell
+uv run python -m utils.dashboard_export
+npm --prefix dashboard run dev
+```
+
+Open the localhost URL printed by Vite. Do not publish the generated snapshot:
+it can contain evaluation questions, answers, and retrieved context.
+
+### Opt-in live evaluation
+
+Live evaluation is a separate, potentially billable operation. Before
+execution, provide the source policy PDF at `data/documents/`, inspect the
+selected configuration and its run IDs, confirm the required local index and
+datasets, and explicitly authorize the expected spend. The source PDF and
+generated execution artifacts are not included in the repository. The
+orchestration CLI supports a preflight `--dry-run`; actual API stages require
+both `--allow-api` and an operator-provided `--spending-allowance-usd`.
+That allowance is a stopping threshold, not a provider-enforced spending cap.
+See [orchestration and offline CI](#orchestration-and-offline-ci) for example
+commands and safeguards.
+
+## Contents
+
+- [Project overview](#project-overview)
+- [Architecture](#architecture)
+- [Technology stack](#technology-stack)
+- [Repository map](#repository-map)
+- [Quick start](#quick-start)
+- [Source policy and golden datasets](#source-policy-and-golden-datasets)
+- [Development evaluation and judge comparison](#development-evaluation-and-judge-comparison)
+- [Controlled RAG experiments](#controlled-rag-experiments)
+- [Final holdout validation](#final-holdout-validation)
+- [Local evaluation dashboard](#local-evaluation-dashboard)
+- [Reliability, telemetry, provenance, and resume](#reliability-telemetry-provenance-and-resume)
+- [Orchestration and offline CI](#orchestration-and-offline-ci)
+- [Limitations and licensing](#limitations-and-licensing)
+
 ## Source policy and golden datasets
 
 The golden datasets in `data/golden/` were prepared for educational RAG
@@ -14,6 +193,11 @@ evaluation purposes using information from:
 The original policy PDF is not distributed through this repository. This
 project is independent and is not affiliated with or endorsed by The New India
 Assurance Co. Ltd.
+
+## Reliability, telemetry, provenance, and resume
+
+The following implementation notes describe the framework's operational
+behavior and local artifact handling.
 
 ## API reliability
 
@@ -291,11 +475,30 @@ npm run dev
 
 Open the localhost URL printed by Vite. After adding or changing local
 artifacts, rerun the exporter and use **Refresh dashboard data**. The app
-provides overview, sample exploration, metric analytics, token/cost and API
-trace exploration, experiment comparison, index/provenance, execution history,
-and a quality-gates results page. Unknown, incomplete, or incompatible data is
-shown as unavailable rather than inferred as zero. Comparisons suppress score
-deltas when dataset hashes or sample coverage differ.
+provides nine views:
+
+1. **Overview** — run status, aggregate scores, sample distributions, and
+   telemetry completeness.
+2. **Sample explorer** — filter samples and inspect references, answers,
+   retrieved contexts, metric scores, and attributed API activity.
+3. **Metric analytics** — per-sample score distributions and metric-level
+   execution consumption.
+4. **Tokens & cost** — provider-reported usage and estimated costs by model,
+   pipeline stage, sample, metric, and HTTP attempt.
+5. **API trace explorer** — logical SDK calls and individual HTTP attempts,
+   including retry distinctions.
+6. **Experiment comparison** — compare runs and paired reports while exposing
+   dataset, index, configuration, and telemetry differences.
+7. **Index & provenance** — inspect index manifests and dataset-to-run
+   lineage.
+8. **Execution history** — review pipeline runs, attempts, failures, resumed
+   work, and artifact-health diagnostics.
+9. **Quality gates** — review versioned individual-sample, aggregate, and
+   business-critical assessments; proposed thresholds are not enforced.
+
+Unknown, incomplete, or incompatible data is shown as unavailable rather than
+inferred as zero. Comparisons suppress score deltas when dataset hashes or
+sample coverage differ.
 
 For offline checks and a production bundle:
 
@@ -314,15 +517,35 @@ must be treated as sensitive local data. The dashboard does not upload data,
 but this is not an absolute guarantee against sensitive content in source
 artifacts.
 
-## Requirements 5–7: development evaluation, judge comparison, and quality gates
+## Development evaluation and judge comparison
 
-The prepared Requirement 5 workflow uses the complete 35-sample development
-split, `chunk_size: 500`, `chunk_overlap: 100`, and `top_k: 3`. It writes to a
-new vector-store directory and collection; it does not reuse the baseline
-vector store. Generation and both judge runs use separate configurations and
-distinct scoring run IDs. GPT-4o and GPT-5 score the same immutable generated
-dataset, with all five existing metrics. The holdout split is excluded from
-development scoring and is reserved for the separate final validation below.
+### Metrics and evaluation methodology
+
+The framework evaluates a fixed generated dataset against its golden
+references using five existing RAGAS metrics:
+
+| Metric | What it assesses |
+| --- | --- |
+| `context_precision` | Whether retrieved context is relevant to the question. |
+| `context_recall` | Whether retrieved context covers evidence in the reference. |
+| `faithfulness` | Whether generated answer claims are supported by retrieved context. |
+| `answer_relevancy` | Whether the answer addresses the question. |
+| `answer_correctness` | Whether the answer aligns with the reference answer. |
+
+Generation and scoring are separate runs. GPT-4o and GPT-5 judge comparisons
+use the same 35 generated answers and contexts; they measure evaluator
+disagreement, not a change in retrieval or generation. R8 and R9 instead
+compare separately generated outputs on the same development questions. The
+15-sample holdout is reserved for final descriptive validation and is not used
+to tune the baseline or thresholds.
+
+The completed baseline workflow uses the complete 35-sample development split,
+`chunk_size: 500`, `chunk_overlap: 100`, and `top_k: 3`. It writes to a
+dedicated vector-store directory and collection. Generation and both judge
+runs use separate configurations and distinct scoring run IDs. GPT-4o and
+GPT-5 score the same immutable generated dataset with all five existing
+metrics. The holdout split is excluded from development scoring and reserved
+for separate final validation.
 
 Set the model names in the current PowerShell session, then execute the stages
 in order only after authorizing billable work:
@@ -358,6 +581,24 @@ on the same answers and contexts; it does not by itself establish a change in
 RAG quality or identify a superior judge.
 Per-metric duration is the sum of recorded metric execution durations and can
 exceed run wall-clock duration when samples execute concurrently.
+
+### GPT-4o and GPT-5 judge comparison
+
+Both completed judge runs scored the same 35 development samples. The table
+shows their aggregate scores and the descriptive GPT-5-minus-GPT-4o difference:
+
+| Metric | GPT-4o | GPT-5 | GPT-5 − GPT-4o |
+| --- | ---: | ---: | ---: |
+| Context precision | 0.759524 | 0.780952 | +0.021429 |
+| Context recall | 0.871429 | 0.857143 | -0.014286 |
+| Faithfulness | 0.864524 | 0.724150 | -0.140374 |
+| Answer relevancy | 0.773451 | 0.755598 | -0.017853 |
+| Answer correctness | 0.614185 | 0.648420 | +0.034235 |
+
+This disagreement is not evidence that the RAG system changed or that either
+judge is more accurate. It warrants review of the affected judgments against
+the question, reference, answer, and retrieved evidence. Only one run per judge
+is available, so judge variability is not estimated.
 
 The comparison command writes the configured JSON report under
 `reports/metrics/judge_comparisons/`. Each gate command writes a distinct
@@ -428,14 +669,14 @@ Comparison and quality-gate outputs are included in the exported snapshot with
 an allowlisted projection; raw answers, contexts, and unknown fields from those
 reports are not copied into these new report sections.
 
-## Assignment 2: controlled RAG experiments (Requirements 8–10)
+## Controlled RAG experiments
 
-The prepared experiments compare against the existing Requirement 5
-development baseline without changing it:
+The prepared experiments compare against the existing development baseline
+without changing it:
 
 | Run | Chunk size / overlap | Retrieval Top K | Index action |
 | --- | --- | ---: | --- |
-| Requirement 5 baseline | 500 / 100 | 3 | Reuse the already verified baseline index |
+| Baseline | 500 / 100 | 3 | Reuse the already verified baseline index |
 | Experiment A — chunking | 1000 / 100 | 3 | Build a new isolated index and manifest |
 | Experiment B — retrieval | 500 / 100 | 5 | Reuse the verified baseline index; do not ingest |
 
@@ -463,7 +704,7 @@ The prepared comparison and advisory quality-gate configs are:
 `config/experiment-comparison-r9-top-k-5.yaml`,
 `config/quality-gates-r8-chunk-1000.yaml`, and
 `config/quality-gates-r9-top-k-5.yaml`. Gate thresholds are unchanged from the
-Requirement 5 proposal, remain unapproved, and are not enforced.
+baseline proposal, remain unapproved, and are not enforced.
 
 ### Completed experiment results (2026-12-02)
 
@@ -502,6 +743,12 @@ The advisory gates failed overall. R8 had 8/35 individual samples pass,
 2/5, and 1/19 pass respectively. Thresholds remain unchanged, provisional,
 unapproved and unenforced.
 
+The per-run quality-gate JSON files are generated local artifacts and are not
+included in Git. They were not present in `quality_gates/results/` during this
+documentation pass, so the counts above are retained from the existing
+execution record and could not be independently recomputed from per-sample
+gate output here.
+
 Recorded known incremental costs were **$3.85749349**: $0.00046852 for the
 R8 index ingestion, $0.01113719 for R8 generation, $0.01096964 for R9
 generation, $1.81461930 for R8 scoring, and $2.02029884 for R9 scoring.
@@ -529,7 +776,7 @@ from one run per configuration. The dashboard comparison page presents these
 as evidence for review, not an automatic declaration that either experiment
 is better.
 
-## Assignment 3: final holdout validation (Requirement 11)
+## Final holdout validation
 
 The final holdout evaluation has completed using the frozen provisional
 baseline: 500-token chunks, 100-token overlap, Top K 3, `gpt-4o-mini`
@@ -550,8 +797,8 @@ provenance separately from development artifacts.
 
 ### Holdout results
 
-The aggregate holdout scores and descriptive differences from the Requirement
-5 GPT-4o development run are:
+The aggregate holdout scores and descriptive differences from the GPT-4o
+baseline development run are:
 
 | Metric | Development (35) | Holdout (15) | Holdout minus development |
 | --- | ---: | ---: | ---: |
@@ -572,6 +819,11 @@ business-check pass counts were 0/7 for factual correctness, 6/7 for policy
 conditions, and 3/7 for unsupported-answer grounding. The thresholds remain
 proposed and unapproved, and enforcement remains disabled. No thresholds or
 frozen evaluation settings were tuned in response to these results.
+
+The holdout's per-sample quality-gate JSON was not available under
+`quality_gates/results/` during this documentation pass. These counts are
+retained from the existing execution record and were not independently
+recomputed from individual gate results.
 
 ### Concerning RAG cases
 
@@ -620,7 +872,7 @@ calculation error. The holdout results must not be used to tune the baseline or
 quality thresholds. No additional evaluation or API calls were performed
 after this frozen run.
 
-## Assignment 4: local orchestration and offline CI
+## Orchestration and offline CI
 
 The orchestration CLI coordinates the existing ingestion, generation, scoring,
 quality-gate, and dashboard-export commands; ingestion is opt-in. The default
@@ -667,18 +919,47 @@ allowance. `ingestion` is excluded from `all`; add it explicitly only when a
 new, empty collection and the required source PDFs are available. An existing
 or incompatible collection is never silently rebuilt.
 
-The automatic GitHub Actions workflow runs offline CI on pull requests to
-`main` and pushes to `main`. It validates committed configuration schemas,
-runs Python tests with `live` tests deselected, runs frontend tests, TypeScript,
-lint and production build, and checks Git whitespace. It requires no API
-secrets, source policy PDF, generated datasets, telemetry, reports, or local
-vector stores. Its seven-day Actions artifact contains only test XML and the
-static dashboard build; those outputs do not contain evaluation datasets or
-run telemetry.
+The [**RAGAS Framework — Build & Test**](.github/workflows/offline-ci.yml)
+workflow runs on pull requests targeting `main` and pushes to `main`. It
+validates committed configuration schemas, runs Python tests with `live` tests
+deselected, runs frontend tests, TypeScript checking, lint, and a production
+build, and checks Git whitespace. It requires no OpenAI credentials, source
+policy PDF, generated datasets, telemetry, reports, or local vector stores.
+Ordinary CI cannot initiate a live evaluation. Its seven-day Actions artifact
+contains only test XML and the static dashboard build; those outputs do not
+contain evaluation datasets or run telemetry.
 
 A manual live GitHub Actions workflow is intentionally deferred. GitHub-hosted
 runners do not have the ignored source PDF, vector stores, datasets, or
 checkpoints, and this public repository has no approved secure provisioning or
 encrypted artifact-recovery design. Do not upload sensitive execution
-artifacts to Actions until that design is explicitly approved. The offline
+artifacts to Actions until that design is explicitly approved. The manual live
+workflow and remote checkpoint recovery are both deferred. The offline
 workflow never initiates live evaluation.
+
+## Limitations and licensing
+
+- The evaluation uses 35 development samples and one 15-sample holdout run.
+  Holdout-to-development differences are descriptive, not paired estimates;
+  neither the holdout nor a single experiment run establishes statistical
+  superiority or broad generalization.
+- Judge-sensitive findings must be reviewed separately from demonstrated
+  retrieval or factual-answer errors. Judge disagreement alone is not a RAG
+  regression.
+- Quality-gate thresholds remain proposed, unapproved, and unenforced. The
+  holdout run failed the provisional individual, aggregate, and
+  business-critical assessments; no thresholds were tuned in response.
+- Costs are telemetry-based estimates, not provider invoices. Historical GPT-5
+  and experiment telemetry has known completeness limitations; unknown usage
+  is not imputed.
+- Generated datasets, vector stores, telemetry, reports, logs, quality-gate
+  outputs, and dashboard snapshots are excluded from Git. A public checkout
+  therefore cannot independently reproduce every locally reported result
+  without the local source document and execution artifacts.
+- The dashboard is intended for local use. Its snapshot can contain questions,
+  answers, and retrieved contexts; do not publish it without reviewing and
+  sanitizing its contents.
+- No license file is included. Public visibility does not grant permission to
+  reuse or redistribute this project or its golden datasets. The source policy
+  is acknowledged above, and this project is not affiliated with or endorsed
+  by its insurer.
