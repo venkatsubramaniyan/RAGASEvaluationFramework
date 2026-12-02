@@ -22,6 +22,7 @@ htmlcov/
 # Vector database
 data/vector_store/
 data/vector_store-r3-smoke-20261201-1920/
+data/vector_store-r5-development-20261201/
 
 # Local smoke-test configuration
 config/rag-r3-smoke-20261201-1920.yaml
@@ -33,6 +34,9 @@ data/documents/*.pdf
 # Generated evaluation artifacts
 data/evaluation_datasets/
 reports/metrics/
+
+# Generated quality-gate results
+quality_gates/results/
 
 # Execution logs
 logs/

@@ -2,9 +2,18 @@ import { AlertTriangle, CheckCheck, CircleHelp, GitCompareArrows, ShieldCheck } 
 import { useState } from 'react'
 import { EmptyPanel, Identifier, metricLabel, metricNames, PageHeading, Panel, StatusBadge } from '../components/common'
 import { formatCount, formatDuration, formatMoney, formatScore } from '../lib/format'
-import type { DashboardData, DashboardRun } from '../types'
+import type {
+  DashboardData,
+  DashboardRun,
+  JudgeComparisonReport,
+  QualityGateMetricResult,
+  QualityGateResult,
+} from '../types'
 
-export function ComparePage({ runs }: { runs: DashboardRun[] }) {
+export function ComparePage({ runs, reports = [] }: {
+  runs: DashboardRun[]
+  reports?: JudgeComparisonReport[]
+}) {
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const selected = runs.filter((run) => selectedIds.includes(run.run_id))
   const reference = selected[0]
@@ -46,7 +55,8 @@ export function ComparePage({ runs }: { runs: DashboardRun[] }) {
   return (
     <>
       <PageHeading title="Experiment comparison" description="Compare scoring runs without hiding dataset or configuration mismatches." />
-      {runs.length < 2 && <div className="notice">Only one evaluation run is currently available. Export additional historical runs to compare experiments.</div>}
+      {reports.map((report) => <JudgeComparisonPanel key={report.comparison_id ?? report.artifact_path} report={report} />)}
+      {runs.length < 2 && reports.length === 0 && <div className="notice">Only one evaluation run is currently available. Export additional historical runs to compare experiments.</div>}
       <Panel title="Select evaluation runs" subtitle="At least two runs are needed to compare metrics">
         <div className="check-list">
           {runs.map((run) => (
@@ -184,18 +194,191 @@ export function HistoryPage({ runs }: { runs: DashboardRun[] }) {
 }
 
 export function QualityPage({ data }: { data: DashboardData }) {
+  const results = data.quality_gates.results ?? []
   return (
     <>
-      <PageHeading title="Quality gates" description="A future view for Requirement 7 quality-gate artifacts." />
-      <Panel title="Gate configuration" className="quality-placeholder">
-        {data.quality_gates.configured ? (
-          <div className="notice">Quality gate artifacts were detected, but this dashboard version does not interpret or enforce thresholds. No pass/fail result is inferred.</div>
-        ) : (
-          <div className="empty-state"><ShieldCheck size={24} /><h2>Not configured</h2><p>Quality gates have not been implemented. No thresholds, gate results or pass/fail status are available.</p></div>
-        )}
-        {data.quality_gates.artifacts.length > 0 && <ul>{data.quality_gates.artifacts.map((path) => <li key={path} className="mono">{path}</li>)}</ul>}
-      </Panel>
+      <PageHeading title="Quality gates" description="Versioned sample, aggregate and business-critical results. Proposed thresholds are reported but never enforced." />
+      {results.length === 0 && (
+        <Panel title="Gate configuration" className="quality-placeholder">
+          {data.quality_gates.configured ? (
+            <div className="notice">Quality-gate artifacts were found, but no supported result could be loaded. Review artifact warnings; no status is inferred.</div>
+          ) : (
+            <div className="empty-state"><ShieldCheck size={24} /><h2>Not configured</h2><p>No quality-gate results are available.</p></div>
+          )}
+          {data.quality_gates.artifacts.length > 0 && <ul>{data.quality_gates.artifacts.map((path) => <li key={path} className="mono">{path}</li>)}</ul>}
+        </Panel>
+      )}
+      {results.map((result) => <QualityGatePanel key={result.artifact_path} result={result} />)}
     </>
+  )
+}
+
+function QualityGatePanel({ result }: { result: QualityGateResult }) {
+  const { sample, aggregate, critical } = result.levels
+  const metricOrder = result.metric_order.filter((metric) => metricNames.includes(
+    metric as (typeof metricNames)[number],
+  ))
+  return (
+    <Panel
+      title={`Quality-gate result · ${result.run.run_id}`}
+      subtitle={`${result.proposal_id} · ${result.thresholds.status} thresholds · ${result.artifact_path}`}
+    >
+      <div className="status-row">
+        <span className="status-badge">Overall: {result.overall_status}</span>
+        <span className="status-badge">Sample level: {sample.status}</span>
+        <span className="status-badge">Aggregate level: {aggregate.status}</span>
+        <span className="status-badge">Critical level: {critical.status}</span>
+        <span className="status-badge">
+          {result.enforcement.enabled ? 'Enforcement enabled' : 'Not enforced'}
+        </span>
+      </div>
+      <p className="detail-text">
+        Development dataset · {formatCount(result.dataset.sample_count)} samples · Judge {result.run.model ?? 'Unknown'} · Index <Identifier value={result.dataset.index_fingerprint} label="index fingerprint" length={14} />
+      </p>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead><tr><th>Aggregate metric</th><th>Observed mean</th><th>Minimum</th><th>Samples observed</th><th>Status</th></tr></thead>
+          <tbody>{metricOrder.map((metric) => {
+            const item = aggregate.metrics[metric]
+            return <tr key={metric}>
+              <td>{metricLabel(metric)}</td>
+              <td>{formatScore(item?.score)}</td>
+              <td>{formatScore(item?.minimum_score)}</td>
+              <td>{formatCount(item?.observed_sample_count ?? aggregate.sample_count)}</td>
+              <td>{item?.status ?? 'not_evaluated'}</td>
+            </tr>
+          })}</tbody>
+        </table>
+      </div>
+      <div className="status-row" aria-label="Sample outcomes by dataset category">
+        {Object.entries(sample.by_category ?? {}).map(([category, counts]) => (
+          <span className="status-badge" key={`sample-${category}`}>
+            {category}: {formatCount(counts.sample_count)} · {formatCount(counts.passed_samples)} pass · {formatCount(counts.failed_samples)} fail · {formatCount(counts.incomplete_samples)} incomplete
+          </span>
+        ))}
+        {Object.entries(critical.by_category ?? {}).map(([category, counts]) => (
+          <span className="status-badge" key={`critical-${category}`}>
+            Critical {category}: {formatCount(counts.sample_count)} · {formatCount(counts.passed_samples)} pass · {formatCount(counts.failed_samples)} fail · {formatCount(counts.incomplete_samples)} incomplete
+          </span>
+        ))}
+      </div>
+      <div className="status-row">
+        <span>History {result.telemetry_completeness.history_complete == null ? 'unknown' : result.telemetry_completeness.history_complete ? 'complete' : 'incomplete'}</span>
+        <span>Usage {result.telemetry_completeness.usage_complete == null ? 'unknown' : result.telemetry_completeness.usage_complete ? 'complete' : 'incomplete'}</span>
+        <span>Cost {result.telemetry_completeness.cost_complete == null ? 'unknown' : result.telemetry_completeness.cost_complete ? 'complete' : 'incomplete'}</span>
+        <span>Would pass {result.enforcement.would_pass == null ? 'not determined' : result.enforcement.would_pass ? 'yes' : 'no'}</span>
+      </div>
+      <details className="detail-section">
+        <summary>Sample results · {formatCount(sample.sample_count)} total · {formatCount(critical.sample_count)} critical</summary>
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead><tr><th>Sample</th><th>Category / severity</th><th>Evaluation</th><th>Sample gate</th><th>Critical gate</th><th>Metric scores</th><th>Business checks</th></tr></thead>
+            <tbody>{sample.samples.map((item) => {
+              const criticalItem = critical.samples.find((candidate) => candidate.sample_id === item.sample_id) ?? item
+              return <tr key={item.sample_id}>
+                <td><Identifier value={item.sample_id} label="sample ID" length={20} /></td>
+                <td>{item.category ?? 'Unknown'} · {item.severity ?? 'Unknown'}</td>
+                <td>{item.evaluation_status}</td>
+                <td>{item.sample_gate_status}</td>
+                <td>{criticalItem.severity?.toLowerCase() === 'critical' ? criticalItem.critical_gate_status : 'Not critical'}</td>
+                <td><MetricScoreList metrics={item.sample_metrics} metricOrder={metricOrder} /></td>
+                <td>{criticalItem.severity?.toLowerCase() === 'critical'
+                  ? Object.entries(criticalItem.business_checks).map(([name, check]) => (
+                    <span className="status-badge" key={name}>{name.replaceAll('_', ' ')}: {check.status}</span>
+                  ))
+                  : '—'}</td>
+              </tr>
+            })}</tbody>
+          </table>
+        </div>
+      </details>
+    </Panel>
+  )
+}
+
+function MetricScoreList({ metrics, metricOrder }: {
+  metrics: Record<string, QualityGateMetricResult>
+  metricOrder: string[]
+}) {
+  return <div className="check-list">{metricOrder.map((metric) => {
+    const item = metrics[metric]
+    return <span key={metric}>{metricLabel(metric)}: {formatScore(item?.score)} / min {formatScore(item?.minimum_score)} ({item?.status ?? 'not_evaluated'})</span>
+  })}</div>
+}
+
+function JudgeComparisonPanel({ report }: { report: JudgeComparisonReport }) {
+  const usageRows = report.metric_order.map((metric) => ({
+    metric,
+    gpt4o: report.judges.gpt4o.metric_usage[metric],
+    gpt5: report.judges.gpt5.metric_usage[metric],
+  }))
+  return (
+    <Panel
+      title="Captured GPT-4o vs GPT-5 judge comparison"
+      subtitle={`${report.comparison_id ?? 'Comparison'} · ${report.artifact_path}`}
+    >
+      <div className="notice">
+        {report.comparison_status === 'complete' ? 'Paired development-set comparison is complete.' : 'Comparison is incomplete; unavailable paired deltas are not inferred.'}
+        {' '}Score differences indicate judge disagreement on the same captured answers and contexts, not a RAG quality regression.
+      </div>
+      <p className="detail-text">
+        Dataset <Identifier value={report.dataset.sha256} label="dataset hash" length={14} /> · {formatCount(report.dataset.sample_count)} development samples · Generation <Identifier value={report.dataset.generation_run_id} label="generation run ID" length={16} />
+      </p>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead><tr><th>Judge</th><th>Model / run</th><th>Completed / failed</th><th>LLM calls</th><th>Embedding calls</th><th>HTTP / retries</th><th>Tokens</th><th>Cost</th><th>Duration</th><th>Completeness</th></tr></thead>
+          <tbody>{(['gpt4o', 'gpt5'] as const).map((key) => {
+            const judge = report.judges[key]
+            return <tr key={key}>
+              <td>{key === 'gpt4o' ? 'GPT-4o' : 'GPT-5'}</td>
+              <td>{judge.model ?? 'Unknown'} · <Identifier value={judge.run_id} label="scoring run ID" length={16} /></td>
+              <td>{formatCount(judge.completed_samples)} / {formatCount(judge.failed_samples)}</td>
+              <td>{formatCount(judge.totals?.logical_llm_calls)}</td>
+              <td>{formatCount(judge.totals?.embedding_calls)}</td>
+              <td>{formatCount(judge.totals?.http_attempts)} / {formatCount(judge.totals?.http_retries)}</td>
+              <td>{formatCount(judge.totals?.total_tokens)}</td>
+              <td>{formatMoney(judge.totals?.cost_usd)}</td>
+              <td>{formatDuration(judge.duration_seconds)}</td>
+              <td>Summary {judge.summary_status} · History {judge.history_complete == null ? 'unknown' : judge.history_complete ? 'complete' : 'incomplete'} · Usage {judge.usage_complete == null ? 'unknown' : judge.usage_complete ? 'complete' : 'incomplete'} · Cost {judge.cost_complete == null ? 'unknown' : judge.cost_complete ? 'complete' : 'incomplete'}</td>
+            </tr>
+          })}</tbody>
+        </table>
+      </div>
+      <div className="table-wrap detail-section">
+        <table className="data-table">
+          <thead><tr><th>Metric</th><th>GPT-4o aggregate</th><th>GPT-5 aggregate</th><th>Paired samples</th><th>GPT-5 − GPT-4o</th><th>GPT-4o calls / tokens / cost / duration</th><th>GPT-5 calls / tokens / cost / duration</th></tr></thead>
+          <tbody>{usageRows.map(({ metric, gpt4o, gpt5 }) => {
+            const difference = report.aggregate_differences[metric]
+            return <tr key={metric}>
+              <td>{metricLabel(metric)}</td>
+              <td>{formatScore(difference?.gpt4o_run_aggregate)}</td>
+              <td>{formatScore(difference?.gpt5_run_aggregate)}</td>
+              <td>{formatCount(difference?.paired_sample_count)}</td>
+              <td>{difference?.delta_gpt5_minus_gpt4o == null ? 'Not calculated' : `${(difference.delta_gpt5_minus_gpt4o * 100).toFixed(2)} pp`}</td>
+              <td>{formatCount(gpt4o?.totals?.logical_llm_calls)} / {formatCount(gpt4o?.totals?.total_tokens)} / {formatMoney(gpt4o?.totals?.cost_usd)} / {formatDuration(gpt4o?.duration_seconds)}</td>
+              <td>{formatCount(gpt5?.totals?.logical_llm_calls)} / {formatCount(gpt5?.totals?.total_tokens)} / {formatMoney(gpt5?.totals?.cost_usd)} / {formatDuration(gpt5?.duration_seconds)}</td>
+            </tr>
+          })}</tbody>
+        </table>
+      </div>
+      {report.metric_duration_scope && <p className="context-meta">{report.metric_duration_scope}</p>}
+      <details className="detail-section">
+        <summary>Per-sample judge scores · {formatCount(report.per_sample.length)} samples</summary>
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead><tr><th>Sample</th><th>Category / severity</th>{report.metric_order.map((metric) => <th key={metric}>{metricLabel(metric)} Δ</th>)}</tr></thead>
+            <tbody>{report.per_sample.map((sample) => <tr key={sample.sample_id}>
+              <td><Identifier value={sample.sample_id} label="sample ID" length={18} /></td>
+              <td>{sample.category ?? 'Unknown'} · {sample.severity ?? 'Unknown'}</td>
+              {report.metric_order.map((metric) => {
+                const delta = sample.metrics[metric]?.delta_gpt5_minus_gpt4o
+                return <td key={metric}>{delta == null ? 'Not calculated' : `${(delta * 100).toFixed(2)} pp`}</td>
+              })}
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </details>
+    </Panel>
   )
 }
 

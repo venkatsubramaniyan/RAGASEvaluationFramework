@@ -22,10 +22,17 @@ async def build_judge(config: ScoringConfig):
     client = await client_factory.create_async_client()
 
     try:
+        model_kwargs = (
+            {"max_tokens": config.judge_max_completion_tokens}
+            if config.judge_max_completion_tokens is not None
+            else {}
+        )
         judge = llm_factory(
             model=judge_model,
             provider="openai",
             client=client,
+            # RAGAS maps max_tokens to max_completion_tokens for GPT-5.
+            **model_kwargs,
         )
 
         embeddings = embedding_factory(

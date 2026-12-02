@@ -434,6 +434,7 @@ async def create_judge(monkeypatch, factory, handler):
     settings = SimpleNamespace(
         judge_model_env="SYNTHETIC_JUDGE",
         embedding_model_env="SYNTHETIC_EMBEDDING",
+        judge_max_completion_tokens=None,
     )
     judge, embeddings, client = await judge_module.build_judge(settings)
     return judge, embeddings, client
@@ -581,6 +582,7 @@ def test_ragas_judge_initialization_failure_closes_client(monkeypatch):
         settings = SimpleNamespace(
             judge_model_env="SYNTHETIC_JUDGE",
             embedding_model_env="SYNTHETIC_EMBEDDING",
+            judge_max_completion_tokens=None,
         )
         with pytest.raises(RuntimeError):
             await judge_module.build_judge(settings)

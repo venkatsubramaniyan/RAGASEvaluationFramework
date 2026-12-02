@@ -34,6 +34,10 @@ SAFE_FAILURES = {
     "authentication", "rate_limit", "server_error", "http_error", "cancelled",
     "timeout", "network_error", "request_error",
 }
+QUALITY_METRIC_ORDER = [
+    "context_precision", "context_recall", "faithfulness",
+    "answer_relevancy", "answer_correctness",
+]
 TOTAL_FIELDS = {
     "logical_llm_calls", "embedding_calls", "http_attempts", "http_retries",
     "structured_output_retries", "input_tokens", "output_tokens", "total_tokens",
@@ -540,6 +544,493 @@ def _safe_scores(value: Any) -> dict[str, float | None]:
         ) else None
         for metric, score in value.items()
         if metric in ALLOWED_METRICS
+    }
+
+
+def _safe_quality_label(value: Any) -> str | None:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9 ._:/-]{1,120}", value):
+        return None
+    normalized = value.casefold()
+    if normalized.startswith(("sk-", "sk_", "key-", "api-key-", "api_key-", "bearer ")):
+        return None
+    if any(term in normalized for term in ("password", "credential", "secret", "api_key")):
+        return None
+    return value
+
+
+def _choice(value: Any, allowed: set[str], default: str) -> str:
+    return value if isinstance(value, str) and value in allowed else default
+
+
+def _safe_gate_metrics(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        return {}
+    safe = {}
+    for metric in QUALITY_METRIC_ORDER:
+        item = value.get(metric)
+        if not isinstance(item, dict):
+            continue
+        score = item.get("score")
+        threshold = item.get("minimum_score")
+        safe[metric] = {
+            "score": _safe_quality_score(score),
+            "minimum_score": _safe_quality_score(threshold),
+            "status": _choice(
+                item.get("status"), {"pass", "fail", "not_evaluated"}, "not_evaluated"
+            ),
+        }
+        count = item.get("observed_sample_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            safe[metric]["observed_sample_count"] = count
+    return safe
+
+
+def _safe_quality_score(value: Any) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0 <= value <= 1
+    ):
+        return value
+    return None
+
+
+def _safe_gate_samples(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    safe_samples = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        sample_id = _safe_identifier(item.get("sample_id"))
+        if sample_id is None:
+            continue
+        metrics = _safe_gate_metrics(item.get("sample_metrics"))
+        critical_metrics = _safe_gate_metrics(item.get("critical_metrics"))
+        business_checks = {}
+        checks = item.get("business_checks")
+        if isinstance(checks, dict):
+            for name in (
+                "factual_correctness", "policy_conditions", "unsupported_answer_grounding",
+            ):
+                check = checks.get(name)
+                if not isinstance(check, dict):
+                    continue
+                metric = check.get("metric")
+                if not isinstance(metric, str) or metric not in ALLOWED_METRICS:
+                    continue
+                business_checks[name] = {
+                    "metric": metric,
+                    "score": _safe_quality_score(check.get("score")),
+                    "minimum_score": _safe_quality_score(check.get("minimum_score")),
+                    "status": _choice(
+                        check.get("status"),
+                        {"pass", "fail", "not_evaluated"},
+                        "not_evaluated",
+                    ),
+                }
+        safe_samples.append({
+            "sample_id": sample_id,
+            "category": _safe_quality_label(item.get("category")),
+            "scenario_type": _safe_quality_label(item.get("scenario_type")),
+            "severity": _safe_quality_label(item.get("severity")),
+            "evaluation_status": _choice(
+                item.get("evaluation_status"),
+                {"completed", "failed", "missing"},
+                "unknown",
+            ),
+            "sample_gate_status": _choice(
+                item.get("sample_gate_status"), {"pass", "fail", "incomplete"},
+                "incomplete",
+            ),
+            "sample_metrics": metrics,
+            "critical_gate_status": _choice(
+                item.get("critical_gate_status"), {"pass", "fail", "incomplete"},
+                "incomplete",
+            ),
+            "critical_metrics": critical_metrics,
+            "business_checks": business_checks,
+        })
+    return safe_samples
+
+
+def _safe_quality_gate_result(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or (
+        value.get("schema_version") != 1
+        or value.get("artifact_type") != "quality_gate_result"
+        or value.get("metric_order") != QUALITY_METRIC_ORDER
+    ):
+        return None
+    dataset = value.get("dataset")
+    run = value.get("run")
+    levels = value.get("levels")
+    thresholds = value.get("thresholds")
+    if not all(isinstance(item, dict) for item in (dataset, run, levels, thresholds)):
+        return None
+    dataset_hash = dataset.get("sha256")
+    fingerprint = dataset.get("index_fingerprint")
+    provenance_hash = dataset.get("provenance_sha256")
+    if any(
+        not isinstance(item, str) or not re.fullmatch(r"[a-f0-9]{64}", item)
+        for item in (dataset_hash, fingerprint, provenance_hash)
+    ):
+        return None
+    if dataset.get("split") != "development":
+        return None
+    safe_levels = {}
+    for name in ("sample", "aggregate", "critical"):
+        level = levels.get(name)
+        if not isinstance(level, dict):
+            return None
+        safe_levels[name] = {
+            "status": _choice(
+                level.get("status"), {"pass", "fail", "incomplete"}, "incomplete"
+            ),
+            "sample_count": level.get("sample_count")
+            if isinstance(level.get("sample_count"), int)
+            and not isinstance(level.get("sample_count"), bool)
+            and level.get("sample_count") >= 0 else None,
+        }
+        for count_name in ("passed_samples", "failed_samples", "incomplete_samples"):
+            count = level.get(count_name)
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                safe_levels[name][count_name] = count
+        categories = level.get("by_category")
+        safe_levels[name]["by_category"] = {}
+        if isinstance(categories, dict):
+            for category, category_counts in categories.items():
+                safe_category = _safe_quality_label(category)
+                if safe_category is None or not isinstance(category_counts, dict):
+                    continue
+                safe_levels[name]["by_category"][safe_category] = {
+                    field: category_counts.get(field)
+                    if isinstance(category_counts.get(field), int)
+                    and not isinstance(category_counts.get(field), bool)
+                    and category_counts.get(field) >= 0 else None
+                    for field in (
+                        "sample_count", "passed_samples",
+                        "failed_samples", "incomplete_samples",
+                    )
+                }
+        if name == "aggregate":
+            safe_levels[name]["metrics"] = _safe_gate_metrics(level.get("metrics"))
+        else:
+            safe_levels[name]["samples"] = _safe_gate_samples(level.get("samples"))
+        if name == "critical":
+            safe_levels[name]["severity_values"] = [
+                label for item in level.get("severity_values", [])
+                if (label := _safe_quality_label(item)) is not None
+            ] if isinstance(level.get("severity_values"), list) else []
+    telemetry = value.get("telemetry_completeness")
+    telemetry = telemetry if isinstance(telemetry, dict) else {}
+    telemetry_totals = _safe_totals(telemetry.get("totals"))
+    run_id = _safe_identifier(run.get("run_id"))
+    proposal_id = _safe_identifier(value.get("proposal_id"))
+    if run_id is None or proposal_id is None:
+        return None
+    safe_run = {
+        "run_id": run_id,
+        "model": _safe_identifier(run.get("model")),
+        "status": _choice(
+            run.get("status"),
+            {"completed", "failed", "interrupted", "cancelled", "unknown"},
+            "unknown",
+        ),
+        "results_status": _choice(
+            run.get("results_status"),
+            {"available", "missing", "malformed", "unreadable"},
+            "unknown",
+        ),
+        "summary_status": _choice(
+            run.get("summary_status"),
+            {"consistent", "missing", "invalid", "inconsistent"},
+            "unknown",
+        ),
+        "validation_status": _choice(
+            run.get("validation_status"), {"complete", "incomplete"}, "incomplete"
+        ),
+    }
+    for field in ("completed_samples", "failed_samples"):
+        count = run.get(field)
+        safe_run[field] = (
+            count if isinstance(count, int) and not isinstance(count, bool) and count >= 0
+            else None
+        )
+    duration = run.get("duration_seconds")
+    safe_run["duration_seconds"] = (
+        duration if isinstance(duration, (int, float))
+        and not isinstance(duration, bool) and math.isfinite(duration) and duration >= 0
+        else None
+    )
+    thresholds_approval = thresholds.get("approval")
+    approval = (
+        thresholds_approval.get("approved")
+        if isinstance(thresholds_approval, dict)
+        and isinstance(thresholds_approval.get("approved"), bool)
+        else False
+    )
+    enforcement = value.get("enforcement")
+    enforcement = enforcement if isinstance(enforcement, dict) else {}
+    would_pass = enforcement.get("would_pass")
+    if not isinstance(would_pass, bool):
+        would_pass = None
+    created_at = value.get("created_at")
+    if isinstance(created_at, str):
+        try:
+            created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00")).isoformat()
+        except ValueError:
+            created_at = None
+    else:
+        created_at = None
+    return {
+        "schema_version": 1,
+        "artifact_type": "quality_gate_result",
+        "proposal_id": proposal_id,
+        "created_at": created_at,
+        "overall_status": _choice(
+            value.get("overall_status"), {"pass", "fail", "incomplete"}, "incomplete"
+        ),
+        "metric_order": QUALITY_METRIC_ORDER,
+        "dataset": {
+            "sha256": dataset_hash,
+            "split": "development",
+            "sample_count": dataset.get("sample_count")
+            if isinstance(dataset.get("sample_count"), int)
+            and not isinstance(dataset.get("sample_count"), bool)
+            and dataset.get("sample_count") >= 0 else None,
+            "generation_run_id": _safe_identifier(dataset.get("generation_run_id")),
+            "index_fingerprint": fingerprint,
+            "provenance_sha256": provenance_hash,
+        },
+        "run": safe_run,
+        "thresholds": {
+            "status": _choice(
+                thresholds.get("status"), {"proposed", "approved"}, "proposed"
+            ),
+            "enforcement_enabled": thresholds.get("enforcement_enabled") is True,
+            "approved": approval,
+        },
+        "levels": safe_levels,
+        "telemetry_completeness": {
+            "artifact_status": _choice(
+                telemetry.get("artifact_status"),
+                {"available", "missing", "invalid", "incompatible"},
+                "unknown",
+            ),
+            "history_complete": telemetry.get("history_complete")
+            if isinstance(telemetry.get("history_complete"), bool) else None,
+            "usage_complete": telemetry.get("usage_complete")
+            if isinstance(telemetry.get("usage_complete"), bool) else None,
+            "cost_complete": telemetry.get("cost_complete")
+            if isinstance(telemetry.get("cost_complete"), bool) else None,
+            "totals": telemetry_totals,
+        },
+        "enforcement": {
+            "enabled": enforcement.get("enabled") is True,
+            "approved": enforcement.get("approved") is True,
+            "status": _choice(
+                enforcement.get("status"),
+                {"pass", "fail", "incomplete", "not_enforced"},
+                "not_enforced",
+            ),
+            "would_pass": would_pass,
+        },
+    }
+
+
+def _safe_judge_comparison(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or (
+        value.get("schema_version") != 1
+        or value.get("artifact_type") != "judge_comparison"
+        or value.get("metric_order") != QUALITY_METRIC_ORDER
+    ):
+        return None
+    dataset = value.get("dataset")
+    judges = value.get("judges")
+    aggregates = value.get("aggregate_differences")
+    samples = value.get("per_sample")
+    if not all(isinstance(item, dict) for item in (dataset, judges, aggregates)):
+        return None
+    if not isinstance(samples, list):
+        return None
+    if dataset.get("split") != "development":
+        return None
+    safe_judges = {}
+    for key in ("gpt4o", "gpt5"):
+        judge = judges.get(key)
+        if not isinstance(judge, dict):
+            return None
+        run_id = _safe_identifier(judge.get("run_id"))
+        if run_id is None:
+            return None
+        totals = _safe_totals(judge.get("totals"))
+        safe_judges[key] = {
+            "run_id": run_id,
+            "model": _safe_identifier(judge.get("model")),
+            "status": _choice(
+                judge.get("status"),
+                {"completed", "failed", "interrupted", "cancelled", "unknown"},
+                "unknown",
+            ),
+            "duration_seconds": judge.get("duration_seconds")
+            if isinstance(judge.get("duration_seconds"), (int, float))
+            and not isinstance(judge.get("duration_seconds"), bool)
+            and math.isfinite(judge.get("duration_seconds"))
+            and judge.get("duration_seconds") >= 0 else None,
+            "total_samples": judge.get("total_samples")
+            if isinstance(judge.get("total_samples"), int)
+            and not isinstance(judge.get("total_samples"), bool)
+            and judge.get("total_samples") >= 0 else None,
+            "completed_samples": judge.get("completed_samples")
+            if isinstance(judge.get("completed_samples"), int)
+            and not isinstance(judge.get("completed_samples"), bool)
+            and judge.get("completed_samples") >= 0 else None,
+            "failed_samples": judge.get("failed_samples")
+            if isinstance(judge.get("failed_samples"), int)
+            and not isinstance(judge.get("failed_samples"), bool)
+            and judge.get("failed_samples") >= 0 else None,
+            "missing_samples": judge.get("missing_samples")
+            if isinstance(judge.get("missing_samples"), int)
+            and not isinstance(judge.get("missing_samples"), bool)
+            and judge.get("missing_samples") >= 0 else None,
+            "failure_rate": _safe_quality_score(judge.get("failure_rate")),
+            "incomplete_rate": _safe_quality_score(judge.get("incomplete_rate")),
+            "telemetry_status": _safe_identifier(judge.get("telemetry_status")),
+            "summary_status": _choice(
+                judge.get("summary_status"),
+                {"consistent", "missing", "invalid", "inconsistent"},
+                "unknown",
+            ),
+            "history_complete": judge.get("history_complete")
+            if isinstance(judge.get("history_complete"), bool) else None,
+            "usage_complete": judge.get("usage_complete")
+            if isinstance(judge.get("usage_complete"), bool) else None,
+            "cost_complete": judge.get("cost_complete")
+            if isinstance(judge.get("cost_complete"), bool) else None,
+            "totals": totals,
+            "metric_usage": {},
+        }
+        usage = judge.get("metric_usage")
+        if isinstance(usage, dict):
+            for metric in QUALITY_METRIC_ORDER:
+                item = usage.get(metric)
+                totals = item.get("totals") if isinstance(item, dict) else None
+                metric_duration = item.get("duration_seconds") if isinstance(
+                    item, dict
+                ) else None
+                execution_count = item.get("execution_count") if isinstance(
+                    item, dict
+                ) else None
+                failed_executions = item.get("failed_executions") if isinstance(
+                    item, dict
+                ) else None
+                safe_judges[key]["metric_usage"][metric] = {
+                    "totals": _safe_totals(totals),
+                    "duration_seconds": (
+                        metric_duration if isinstance(metric_duration, (int, float))
+                        and not isinstance(metric_duration, bool)
+                        and math.isfinite(metric_duration) and metric_duration >= 0
+                        else None
+                    ),
+                    "execution_count": (
+                        execution_count if isinstance(execution_count, int)
+                        and not isinstance(execution_count, bool) and execution_count >= 0
+                        else None
+                    ),
+                    "failed_executions": (
+                        failed_executions if isinstance(failed_executions, int)
+                        and not isinstance(failed_executions, bool) and failed_executions >= 0
+                        else None
+                    ),
+                }
+    safe_aggregates = {}
+    for metric in QUALITY_METRIC_ORDER:
+        item = aggregates.get(metric)
+        if not isinstance(item, dict):
+            return None
+        count = item.get("paired_sample_count")
+        safe_aggregates[metric] = {
+            "gpt4o_run_aggregate": _safe_quality_score(item.get("gpt4o_run_aggregate")),
+            "gpt5_run_aggregate": _safe_quality_score(item.get("gpt5_run_aggregate")),
+            "paired_gpt4o_mean": _safe_quality_score(item.get("paired_gpt4o_mean")),
+            "paired_gpt5_mean": _safe_quality_score(item.get("paired_gpt5_mean")),
+            "paired_sample_count": count if isinstance(count, int)
+            and not isinstance(count, bool) and count >= 0 else 0,
+            "delta_gpt5_minus_gpt4o": item.get("delta_gpt5_minus_gpt4o")
+            if isinstance(item.get("delta_gpt5_minus_gpt4o"), (int, float))
+            and not isinstance(item.get("delta_gpt5_minus_gpt4o"), bool)
+            and math.isfinite(item.get("delta_gpt5_minus_gpt4o"))
+            and -1 <= item.get("delta_gpt5_minus_gpt4o") <= 1 else None,
+            "delta_status": _choice(
+                item.get("delta_status"),
+                {"comparable", "incomplete_pair_coverage"},
+                "incomplete_pair_coverage",
+            ),
+        }
+    safe_samples = []
+    for item in samples:
+        if not isinstance(item, dict):
+            continue
+        sample_id = _safe_identifier(item.get("sample_id"))
+        metrics = item.get("metrics")
+        if sample_id is None or not isinstance(metrics, dict):
+            continue
+        safe_metrics = {}
+        for metric in QUALITY_METRIC_ORDER:
+            values = metrics.get(metric)
+            if not isinstance(values, dict):
+                continue
+            delta = values.get("delta_gpt5_minus_gpt4o")
+            safe_metrics[metric] = {
+                "gpt4o_score": _safe_quality_score(values.get("gpt4o_score")),
+                "gpt5_score": _safe_quality_score(values.get("gpt5_score")),
+                "delta_gpt5_minus_gpt4o": delta if (
+                    isinstance(delta, (int, float)) and not isinstance(delta, bool)
+                    and math.isfinite(delta) and -1 <= delta <= 1
+                ) else None,
+            }
+        safe_samples.append({
+            "sample_id": sample_id,
+            "category": _safe_quality_label(item.get("category")),
+            "severity": _safe_quality_label(item.get("severity")),
+            "gpt4o_status": _safe_identifier(item.get("gpt4o_status")),
+            "gpt5_status": _safe_identifier(item.get("gpt5_status")),
+            "metrics": safe_metrics,
+        })
+    hashes = (dataset.get("sha256"), dataset.get("index_fingerprint"),
+              dataset.get("provenance_sha256"))
+    if any(not isinstance(item, str) or not re.fullmatch(r"[a-f0-9]{64}", item)
+           for item in hashes):
+        return None
+    return {
+        "schema_version": 1,
+        "artifact_type": "judge_comparison",
+        "comparison_id": _safe_identifier(value.get("comparison_id")),
+        "comparison_status": _choice(
+            value.get("comparison_status"), {"complete", "incomplete"}, "incomplete"
+        ),
+        "dataset": {
+            "sha256": hashes[0],
+            "split": "development",
+            "sample_count": dataset.get("sample_count")
+            if isinstance(dataset.get("sample_count"), int)
+            and not isinstance(dataset.get("sample_count"), bool)
+            and dataset.get("sample_count") >= 0 else None,
+            "generation_run_id": _safe_identifier(dataset.get("generation_run_id")),
+            "index_fingerprint": hashes[1],
+            "provenance_sha256": hashes[2],
+        },
+        "metric_order": QUALITY_METRIC_ORDER,
+        "metric_duration_scope": (
+            "Sum of recorded per-metric execution durations; concurrent samples "
+            "can make this exceed run wall-clock duration."
+        ),
+        "judges": safe_judges,
+        "aggregate_differences": safe_aggregates,
+        "per_sample": safe_samples,
     }
 
 
@@ -1226,12 +1717,44 @@ def build_dashboard_data(repo_root: Path) -> dict[str, Any]:
         }
 
     known_quality_artifacts = []
+    quality_results = []
     quality_dir = root / "quality_gates"
     if quality_dir.exists():
-        known_quality_artifacts = [
-            _relative(path, root) for path in quality_dir.rglob("*.json")
-            if path.is_file()
-        ]
+        for path in sorted(quality_dir.rglob("*.json")):
+            if not path.is_file():
+                continue
+            known_quality_artifacts.append(_relative(path, root))
+            raw = _read_json(path, root, diagnostics)
+            if raw is None:
+                continue
+            projected = _safe_quality_gate_result(raw)
+            if projected is None:
+                _diagnostic(
+                    diagnostics, root, path, "incompatible_quality_gate",
+                    "Quality-gate artifact is not a supported safe result.",
+                )
+                continue
+            projected["artifact_path"] = _relative(path, root)
+            quality_results.append(projected)
+
+    judge_comparisons = []
+    comparison_dir = root / "reports" / "metrics" / "judge_comparisons"
+    if comparison_dir.exists():
+        for path in sorted(comparison_dir.rglob("*.json")):
+            if not path.is_file():
+                continue
+            raw = _read_json(path, root, diagnostics)
+            if raw is None:
+                continue
+            projected = _safe_judge_comparison(raw)
+            if projected is None:
+                _diagnostic(
+                    diagnostics, root, path, "incompatible_judge_comparison",
+                    "Judge-comparison artifact is not a supported safe result.",
+                )
+                continue
+            projected["artifact_path"] = _relative(path, root)
+            judge_comparisons.append(projected)
     data = {
         "schema_version": SCHEMA_VERSION,
         "exported_at": datetime.now(timezone.utc).isoformat(),
@@ -1245,7 +1768,9 @@ def build_dashboard_data(repo_root: Path) -> dict[str, Any]:
         "quality_gates": {
             "configured": bool(known_quality_artifacts),
             "artifacts": known_quality_artifacts,
+            "results": quality_results,
         },
+        "judge_comparisons": judge_comparisons,
         "diagnostics": diagnostics,
     }
     return data
