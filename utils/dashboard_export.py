@@ -1034,6 +1034,450 @@ def _safe_judge_comparison(value: Any) -> dict[str, Any] | None:
     }
 
 
+def _safe_experiment_hash(value: Any) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) else None
+
+
+def _safe_experiment_count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _safe_experiment_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
+def _safe_experiment_telemetry(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        value = {}
+    latency = value.get("sample_latency_seconds")
+    safe_latency = None
+    if isinstance(latency, dict) and _safe_experiment_count(latency.get("sample_count")) is not None:
+        safe_latency = {
+            "sample_count": _safe_experiment_count(latency.get("sample_count")),
+            **{
+                key: _safe_experiment_number(latency.get(key))
+                for key in ("mean", "p50", "p95", "maximum")
+            },
+        }
+    metric_usage = {}
+    source_metrics = value.get("metric_usage")
+    if isinstance(source_metrics, dict):
+        for metric in QUALITY_METRIC_ORDER:
+            item = source_metrics.get(metric)
+            if not isinstance(item, dict):
+                continue
+            execution_count = _safe_experiment_count(item.get("execution_count"))
+            failed_executions = _safe_experiment_count(item.get("failed_executions"))
+            if execution_count is None or failed_executions is None:
+                continue
+            metric_usage[metric] = {
+                "totals": _safe_totals(item.get("totals")),
+                "execution_count": execution_count,
+                "failed_executions": failed_executions,
+                "duration_seconds": _safe_experiment_number(item.get("duration_seconds")),
+            }
+    return {
+        "artifact_status": _choice(
+            value.get("artifact_status"), {"available", "missing", "invalid"}, "missing"
+        ),
+        "status": _choice(
+            value.get("status"), {"running", "completed", "failed", "interrupted"}, "unknown"
+        ),
+        "history_complete": value.get("history_complete")
+        if isinstance(value.get("history_complete"), bool) else None,
+        "totals": _safe_totals(value.get("totals")),
+        "metric_usage": metric_usage,
+        "execution_duration_seconds": _safe_experiment_number(
+            value.get("execution_duration_seconds")
+        ),
+        "sample_latency_seconds": safe_latency,
+        "events_status": _choice(
+            value.get("events_status"), {"available", "missing_or_invalid"}, "missing_or_invalid"
+        ),
+    }
+
+
+def _safe_experiment_metric(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    counts = {
+        key: _safe_experiment_count(value.get(key))
+        for key in ("paired_sample_count", "improvements", "regressions", "unchanged")
+    }
+    if any(item is None for item in counts.values()):
+        return None
+    delta = value.get("mean_delta")
+    return {
+        **counts,
+        "baseline_paired_mean": _safe_quality_score(value.get("baseline_paired_mean")),
+        "experiment_paired_mean": _safe_quality_score(value.get("experiment_paired_mean")),
+        "mean_delta": delta if (
+            isinstance(delta, (int, float)) and not isinstance(delta, bool)
+            and math.isfinite(delta) and -1 <= delta <= 1
+        ) else None,
+        "delta_status": _choice(
+            value.get("delta_status"), {"comparable", "incomplete_pair_coverage"},
+            "incomplete_pair_coverage",
+        ),
+    }
+
+
+def _safe_experiment_index(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    chunking = value.get("chunking")
+    fingerprint = _safe_experiment_hash(value.get("index_fingerprint"))
+    content_hash = _safe_experiment_hash(value.get("indexed_content_sha256"))
+    if not isinstance(chunking, dict) or fingerprint is None or content_hash is None:
+        return None
+    safe_chunking = {
+        "chunk_size": _safe_experiment_count(chunking.get("chunk_size")),
+        "chunk_overlap": _safe_experiment_count(chunking.get("chunk_overlap")),
+        "encoding": _safe_quality_label(chunking.get("encoding")),
+    }
+    if any(item is None for item in safe_chunking.values()):
+        return None
+    source_documents = value.get("source_documents")
+    if not isinstance(source_documents, list):
+        return None
+    documents = []
+    for item in source_documents:
+        if not isinstance(item, dict):
+            continue
+        name, digest = _safe_quality_label(item.get("name")), _safe_experiment_hash(item.get("sha256"))
+        if name is not None and digest is not None:
+            documents.append({"name": name, "sha256": digest})
+    result = {
+        "collection_name": _safe_identifier(value.get("collection_name")),
+        "collection_id": _safe_identifier(value.get("collection_id")),
+        "index_fingerprint": fingerprint,
+        "indexed_content_sha256": content_hash,
+        "indexed_chunk_count": _safe_experiment_count(value.get("indexed_chunk_count")),
+        "source_documents": documents,
+        "embedding_model": _safe_identifier(value.get("embedding_model")),
+        "embedding_dimensions": _safe_experiment_count(value.get("embedding_dimensions")),
+        "chunking": safe_chunking,
+        "distance_metric": _safe_identifier(value.get("distance_metric")),
+        "ingestion_run_id": _safe_identifier(value.get("ingestion_run_id")),
+        "retrieval_top_k": _safe_experiment_count(value.get("retrieval_top_k")),
+    }
+    if any(
+        result[key] is None
+        for key in (
+            "collection_name", "collection_id", "indexed_chunk_count",
+            "embedding_model", "embedding_dimensions", "distance_metric",
+            "ingestion_run_id", "retrieval_top_k",
+        )
+    ) or not result["source_documents"]:
+        return None
+    return result
+
+
+def _safe_experiment_comparison(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or value.get("artifact_type") != "experiment_comparison":
+        return None
+    dataset, configuration = value.get("dataset"), value.get("configuration")
+    runs, indexes = value.get("runs"), value.get("indexes")
+    aggregate, critical = value.get("aggregate_metrics"), value.get("critical_scenarios")
+    if not all(isinstance(item, dict) for item in (dataset, configuration, runs, indexes, aggregate, critical)):
+        return None
+    experiment_id = _safe_identifier(value.get("experiment_id"))
+    hashes = [
+        _safe_experiment_hash(dataset.get(key))
+        for key in ("golden_dataset_sha256", "baseline_dataset_sha256", "experiment_dataset_sha256")
+    ]
+    experiment_type = _choice(value.get("experiment_type"), {"chunking", "retrieval"}, "")
+    if experiment_id is None or any(item is None for item in hashes) or not experiment_type:
+        return None
+    if dataset.get("split") != "development":
+        return None
+    sample_count = _safe_experiment_count(dataset.get("sample_count"))
+    paired_sample_count = _safe_experiment_count(dataset.get("paired_sample_count"))
+    critical_sample_count = _safe_experiment_count(critical.get("sample_count"))
+    index_strategy = value.get("index_strategy")
+    if (
+        sample_count is None
+        or paired_sample_count is None
+        or critical_sample_count is None
+        or index_strategy not in {
+            "new_isolated_index", "reuse_verified_baseline_index",
+        }
+    ):
+        return None
+
+    safe_configuration = {}
+    for side in ("baseline", "experiment"):
+        config = configuration.get(side)
+        chunking = config.get("chunking") if isinstance(config, dict) else None
+        if not isinstance(chunking, dict):
+            return None
+        safe_configuration[side] = {
+            "chunking": {
+                "chunk_size": _safe_experiment_count(chunking.get("chunk_size")),
+                "chunk_overlap": _safe_experiment_count(chunking.get("chunk_overlap")),
+                "encoding": _safe_quality_label(chunking.get("encoding")),
+            },
+            "retrieval_top_k": _safe_experiment_count(config.get("retrieval_top_k")),
+            "generation_max_output_tokens": _safe_experiment_count(config.get("generation_max_output_tokens")),
+            "generation_prompt_sha256": _safe_experiment_hash(config.get("generation_prompt_sha256")),
+        }
+        if (
+            any(item is None for item in safe_configuration[side]["chunking"].values())
+            or any(
+                safe_configuration[side][key] is None
+                for key in (
+                    "retrieval_top_k", "generation_max_output_tokens",
+                    "generation_prompt_sha256",
+                )
+            )
+        ):
+            return None
+
+    safe_runs = {}
+    for key in ("baseline_generation", "experiment_generation"):
+        run = runs.get(key)
+        if not isinstance(run, dict):
+            return None
+        run_id = _safe_identifier(run.get("run_id"))
+        digest = _safe_experiment_hash(run.get("dataset_hash"))
+        provenance = _safe_experiment_hash(run.get("provenance_sha256"))
+        fingerprint = _safe_experiment_hash(run.get("index_fingerprint"))
+        count = _safe_experiment_count(run.get("sample_count"))
+        if None in (run_id, digest, provenance, fingerprint, count):
+            return None
+        safe_runs[key] = {
+            "run_id": run_id, "dataset_hash": digest, "sample_count": count,
+            "provenance_sha256": provenance, "index_fingerprint": fingerprint,
+            "telemetry": _safe_experiment_telemetry(run.get("telemetry")),
+        }
+    for key in ("baseline_scoring", "experiment_scoring"):
+        run = runs.get(key)
+        run_id = _safe_identifier(run.get("run_id")) if isinstance(run, dict) else None
+        if run_id is None:
+            return None
+        counts = {
+            field: _safe_experiment_count(run.get(field))
+            for field in ("completed_samples", "failed_samples", "missing_samples")
+        }
+        if any(item is None for item in counts.values()):
+            return None
+        aggregate_scores = run.get("aggregate_scores")
+        aggregate_scores = aggregate_scores if isinstance(aggregate_scores, dict) else {}
+        safe_runs[key] = {
+            "run_id": run_id,
+            "model": _safe_identifier(run.get("model")),
+            "status": _choice(run.get("status"), {"running", "completed", "failed", "interrupted"}, "unknown"),
+            "complete": run.get("complete") is True,
+            "summary_status": _choice(run.get("summary_status"), {"consistent", "missing", "inconsistent"}, "inconsistent"),
+            "results_status": _choice(run.get("results_status"), {"available", "missing", "invalid", "inconsistent"}, "invalid"),
+            **counts,
+            "duration_seconds": _safe_experiment_number(run.get("duration_seconds")),
+            "aggregate_scores": {
+                metric: _safe_quality_score(aggregate_scores.get(metric))
+                for metric in QUALITY_METRIC_ORDER
+            },
+            "telemetry": _safe_experiment_telemetry(run.get("telemetry")),
+        }
+
+    safe_aggregate = {
+        metric: _safe_experiment_metric(aggregate.get(metric))
+        for metric in QUALITY_METRIC_ORDER
+    }
+    if any(item is None for item in safe_aggregate.values()):
+        return None
+    safe_critical_metrics = {
+        metric: _safe_experiment_metric(
+            critical.get("metrics", {}).get(metric)
+            if isinstance(critical.get("metrics"), dict) else None
+        )
+        for metric in QUALITY_METRIC_ORDER
+    }
+    if any(item is None for item in safe_critical_metrics.values()):
+        return None
+    rows = []
+    source_rows = value.get("per_sample")
+    if not isinstance(source_rows, list) or len(source_rows) != sample_count:
+        return None
+    for item in source_rows:
+        if not isinstance(item, dict):
+            continue
+        sample_id, source_metrics = _safe_identifier(item.get("sample_id")), item.get("metrics")
+        if sample_id is None or not isinstance(source_metrics, dict):
+            continue
+        metrics = {}
+        for metric in QUALITY_METRIC_ORDER:
+            change = source_metrics.get(metric)
+            if not isinstance(change, dict):
+                continue
+            delta = change.get("delta")
+            metrics[metric] = {
+                "baseline_score": _safe_quality_score(change.get("baseline_score")),
+                "experiment_score": _safe_quality_score(change.get("experiment_score")),
+                "delta": delta if (
+                    isinstance(delta, (int, float)) and not isinstance(delta, bool)
+                    and math.isfinite(delta) and -1 <= delta <= 1
+                ) else None,
+                "status": _choice(change.get("status"), {"improved", "regressed", "unchanged", "not_evaluated"}, "not_evaluated"),
+            }
+        if len(metrics) != len(QUALITY_METRIC_ORDER):
+            continue
+        rows.append({
+            "sample_id": sample_id,
+            "category": _safe_quality_label(item.get("category")),
+            "scenario_type": _safe_quality_label(item.get("scenario_type")),
+            "severity": _safe_quality_label(item.get("severity")),
+            "baseline_scored": item.get("baseline_scored") is True,
+            "experiment_scored": item.get("experiment_scored") is True,
+            "metrics": metrics,
+            "improved_metrics": [m for m in QUALITY_METRIC_ORDER if metrics[m]["status"] == "improved"],
+            "regressed_metrics": [m for m in QUALITY_METRIC_ORDER if metrics[m]["status"] == "regressed"],
+            "critical_improved": item.get("critical_improved") is True,
+            "critical_regressed": item.get("critical_regressed") is True,
+            "response_changed": item.get("response_changed") is True,
+            "baseline_response_sha256": _safe_experiment_hash(item.get("baseline_response_sha256")),
+            "experiment_response_sha256": _safe_experiment_hash(item.get("experiment_response_sha256")),
+            "response_length_chars_delta": item.get("response_length_chars_delta")
+            if isinstance(item.get("response_length_chars_delta"), int) and not isinstance(item.get("response_length_chars_delta"), bool) else 0,
+            "retrieved_contexts_changed": item.get("retrieved_contexts_changed") is True,
+            "baseline_context_count": _safe_experiment_count(item.get("baseline_context_count")) or 0,
+            "experiment_context_count": _safe_experiment_count(item.get("experiment_context_count")) or 0,
+            "retrieved_context_count_delta": item.get("retrieved_context_count_delta")
+            if isinstance(item.get("retrieved_context_count_delta"), int) and not isinstance(item.get("retrieved_context_count_delta"), bool) else 0,
+            "added_context_sha256": [h for h in item.get("added_context_sha256", []) if _safe_experiment_hash(h)]
+            if isinstance(item.get("added_context_sha256"), list) else [],
+            "removed_context_sha256": [h for h in item.get("removed_context_sha256", []) if _safe_experiment_hash(h)]
+            if isinstance(item.get("removed_context_sha256"), list) else [],
+            "added_chunk_ids": [v for x in item.get("added_chunk_ids", []) if (v := _safe_identifier(x))]
+            if isinstance(item.get("added_chunk_ids"), list) else [],
+            "removed_chunk_ids": [v for x in item.get("removed_chunk_ids", []) if (v := _safe_identifier(x))]
+            if isinstance(item.get("removed_chunk_ids"), list) else [],
+            "evidence_assessment": "insufficient_evidence",
+        })
+    if len(rows) != sample_count or len({row["sample_id"] for row in rows}) != sample_count:
+        return None
+
+    safe_indexes = {
+        "baseline": _safe_experiment_index(indexes.get("baseline")),
+        "experiment": _safe_experiment_index(indexes.get("experiment")),
+    }
+    if any(item is None for item in safe_indexes.values()):
+        return None
+    source_resources = value.get("resources")
+    safe_resources = {}
+    if isinstance(source_resources, dict):
+        for side in ("baseline", "experiment"):
+            components = source_resources.get(side)
+            if not isinstance(components, dict):
+                continue
+            safe_resources[side] = {
+                component: _safe_experiment_telemetry(components.get(component))
+                for component in ("index_ingestion", "generation", "evaluation")
+            }
+    source_costs = value.get("costs")
+    safe_costs = {}
+    if isinstance(source_costs, dict):
+        for side in ("baseline", "experiment"):
+            source = source_costs.get(side)
+            if not isinstance(source, dict):
+                continue
+            target = {}
+            for component in ("index_ingestion", "generation", "evaluation"):
+                item = source.get(component)
+                if not isinstance(item, dict):
+                    continue
+                amount = item.get("cost_usd")
+                try:
+                    parsed = Decimal(amount) if amount is not None else None
+                except (InvalidOperation, TypeError, ValueError):
+                    parsed = None
+                target[component] = {
+                    "cost_usd": (
+                        str(parsed) if parsed is not None and parsed.is_finite() and parsed >= 0
+                        else None
+                    ),
+                    "cost_complete": item.get("cost_complete") is True
+                    and parsed is not None and parsed.is_finite() and parsed >= 0,
+                }
+            for key in (
+                "end_to_end_cost_usd", "incremental_index_cost_usd",
+                "incremental_cost_usd",
+            ):
+                amount = source.get(key)
+                try:
+                    parsed = Decimal(amount) if amount is not None else None
+                except (InvalidOperation, TypeError, ValueError):
+                    parsed = None
+                target[key] = (
+                    str(parsed) if parsed is not None and parsed.is_finite() and parsed >= 0
+                    else None
+                )
+            target["end_to_end_cost_complete"] = (
+                source.get("end_to_end_cost_complete") is True
+                and target.get("end_to_end_cost_usd") is not None
+            )
+            target["incremental_cost_complete"] = (
+                source.get("incremental_cost_complete") is True
+                and target.get("incremental_cost_usd") is not None
+            )
+            target["index_reused"] = source.get("index_reused") is True
+            safe_costs[side] = target
+    safe_critical_ids = {}
+    for key in ("regressed_sample_ids", "improved_sample_ids", "mixed_change_sample_ids"):
+        safe_critical_ids[key] = [
+            safe_id for item in critical.get(key, [])
+            if (safe_id := _safe_identifier(item)) is not None
+        ] if isinstance(critical.get(key), list) else []
+    created_at = value.get("created_at")
+    if isinstance(created_at, str):
+        try:
+            datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        except ValueError:
+            created_at = None
+    else:
+        created_at = None
+    return {
+        "schema_version": 1,
+        "artifact_type": "experiment_comparison",
+        "experiment_id": experiment_id,
+        "created_at": created_at,
+        "comparison_status": _choice(value.get("comparison_status"), {"complete", "incomplete"}, "incomplete"),
+        "experiment_type": experiment_type,
+        "dataset": {
+            "split": "development",
+            "sample_count": sample_count,
+            "golden_dataset_sha256": hashes[0],
+            "baseline_dataset_sha256": hashes[1],
+            "experiment_dataset_sha256": hashes[2],
+            "paired_sample_count": paired_sample_count,
+        },
+        "metric_order": QUALITY_METRIC_ORDER,
+        "configuration": safe_configuration,
+        "index_strategy": index_strategy,
+        "indexes": safe_indexes,
+        "runs": safe_runs,
+        "aggregate_metrics": safe_aggregate,
+        "critical_scenarios": {
+            "sample_count": critical_sample_count,
+            **safe_critical_ids,
+            "metrics": safe_critical_metrics,
+        },
+        "per_sample": rows,
+        "resources": safe_resources,
+        "costs": safe_costs,
+        "interpretation": {
+            "automatic_quality_verdict": None,
+            "evidence_assessment": "insufficient_evidence",
+            "note": "Score, answer-hash, and retrieved-chunk changes are signals, not proof of answer-quality improvement. Review source evidence manually.",
+            "review_categories": [
+                "genuine_answer_quality_improvement", "potential_retrieval_improvement",
+                "metric_or_judge_variability", "insufficient_evidence",
+            ],
+        },
+    }
+
+
 def _valid_index(index: Any) -> bool:
     if not isinstance(index, dict):
         return False
@@ -1755,6 +2199,24 @@ def build_dashboard_data(repo_root: Path) -> dict[str, Any]:
                 continue
             projected["artifact_path"] = _relative(path, root)
             judge_comparisons.append(projected)
+    experiment_comparisons = []
+    experiment_comparison_dir = root / "reports" / "metrics" / "experiment_comparisons"
+    if experiment_comparison_dir.exists():
+        for path in sorted(experiment_comparison_dir.rglob("*.json")):
+            if not path.is_file():
+                continue
+            raw = _read_json(path, root, diagnostics)
+            if raw is None:
+                continue
+            projected = _safe_experiment_comparison(raw)
+            if projected is None:
+                _diagnostic(
+                    diagnostics, root, path, "incompatible_experiment_comparison",
+                    "Experiment-comparison artifact is not a supported safe result.",
+                )
+                continue
+            projected["artifact_path"] = _relative(path, root)
+            experiment_comparisons.append(projected)
     data = {
         "schema_version": SCHEMA_VERSION,
         "exported_at": datetime.now(timezone.utc).isoformat(),
@@ -1771,6 +2233,7 @@ def build_dashboard_data(repo_root: Path) -> dict[str, Any]:
             "results": quality_results,
         },
         "judge_comparisons": judge_comparisons,
+        "experiment_comparisons": experiment_comparisons,
         "diagnostics": diagnostics,
     }
     return data

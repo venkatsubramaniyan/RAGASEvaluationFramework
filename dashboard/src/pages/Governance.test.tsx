@@ -1,7 +1,13 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { ComparePage, QualityPage } from './Governance'
-import type { DashboardData, DashboardRun, JudgeComparisonReport, QualityGateResult } from '../types'
+import type {
+  DashboardData,
+  DashboardRun,
+  ExperimentComparisonReport,
+  JudgeComparisonReport,
+  QualityGateResult,
+} from '../types'
 
 function scoringRuns(datasetHashes: [string, string], coverage: [string[], string[]]): DashboardRun[] {
   return ['run-a', 'run-b'].map((run_id, index) => ({
@@ -36,6 +42,107 @@ describe('experiment comparability warnings', () => {
 
     expect(screen.getAllByText(/sample coverage differs/).length).toBe(2)
     expect(screen.queryByText('Δ vs baseline')).not.toBeInTheDocument()
+  })
+})
+
+describe('RAG experiment comparison reports', () => {
+  it('renders paired metric changes, critical regressions, and resource costs', () => {
+    const report = {
+      schema_version: 1,
+      artifact_type: 'experiment_comparison',
+      artifact_path: 'reports/metrics/experiment_comparisons/r8.json',
+      experiment_id: 'r8-chunking',
+      created_at: '2026-12-02T00:00:00Z',
+      comparison_status: 'complete',
+      experiment_type: 'chunking',
+      dataset: {
+        split: 'development',
+        sample_count: 1,
+        golden_dataset_sha256: 'a'.repeat(64),
+        baseline_dataset_sha256: 'b'.repeat(64),
+        experiment_dataset_sha256: 'c'.repeat(64),
+        paired_sample_count: 1,
+      },
+      metric_order: ['faithfulness'],
+      configuration: {
+        baseline: {
+          chunking: { chunk_size: 500, chunk_overlap: 100, encoding: 'cl100k_base' },
+          retrieval_top_k: 3, generation_max_output_tokens: 1200, generation_prompt_sha256: 'd'.repeat(64),
+        },
+        experiment: {
+          chunking: { chunk_size: 1000, chunk_overlap: 100, encoding: 'cl100k_base' },
+          retrieval_top_k: 3, generation_max_output_tokens: 1200, generation_prompt_sha256: 'd'.repeat(64),
+        },
+      },
+      index_strategy: 'new_isolated_index',
+      indexes: {
+        baseline: { index_fingerprint: 'e'.repeat(64), indexed_chunk_count: 71 },
+        experiment: { index_fingerprint: 'f'.repeat(64), indexed_chunk_count: 37 },
+      },
+      runs: {
+        baseline_generation: { run_id: 'base-gen', telemetry: { execution_duration_seconds: 10 } },
+        experiment_generation: { run_id: 'exp-gen', telemetry: { execution_duration_seconds: 12 } },
+        baseline_scoring: { run_id: 'base-score', duration_seconds: 20 },
+        experiment_scoring: { run_id: 'exp-score', duration_seconds: 22 },
+      },
+      aggregate_metrics: {
+        faithfulness: {
+          paired_sample_count: 1, baseline_paired_mean: 0.9, experiment_paired_mean: 0.7,
+          mean_delta: -0.2, improvements: 0, regressions: 1, unchanged: 0,
+          delta_status: 'comparable',
+        },
+      },
+      critical_scenarios: {
+        sample_count: 1,
+        regressed_sample_ids: ['INS_022'],
+        improved_sample_ids: [],
+        mixed_change_sample_ids: [],
+        metrics: {},
+      },
+      per_sample: [{
+        sample_id: 'INS_022',
+        category: 'policy',
+        scenario_type: 'coverage',
+        severity: 'critical',
+        baseline_scored: true,
+        experiment_scored: true,
+        metrics: { faithfulness: { baseline_score: 0.9, experiment_score: 0.7, delta: -0.2, status: 'regressed' } },
+        improved_metrics: [],
+        regressed_metrics: ['faithfulness'],
+        critical_improved: false,
+        critical_regressed: true,
+        response_changed: true,
+        baseline_response_sha256: '1'.repeat(64),
+        experiment_response_sha256: '2'.repeat(64),
+        response_length_chars_delta: 2,
+        retrieved_contexts_changed: true,
+        baseline_context_count: 3,
+        experiment_context_count: 3,
+        retrieved_context_count_delta: 0,
+        added_context_sha256: [],
+        removed_context_sha256: [],
+        added_chunk_ids: [],
+        removed_chunk_ids: [],
+        evidence_assessment: 'insufficient_evidence',
+      }],
+      resources: {
+        baseline: {},
+        experiment: {},
+      },
+      costs: {
+        baseline: { end_to_end_cost_usd: '1.00' },
+        experiment: { end_to_end_cost_usd: '1.20', incremental_cost_usd: '1.20' },
+      },
+      interpretation: { automatic_quality_verdict: null, evidence_assessment: 'insufficient_evidence', note: '', review_categories: [] },
+    } as unknown as ExperimentComparisonReport
+
+    render(<ComparePage runs={[]} experiments={[report]} />)
+
+    expect(screen.getByText('r8-chunking · chunking experiment')).toBeInTheDocument()
+    expect(screen.getAllByText('-20.00 pp').length).toBe(1)
+    expect(screen.getAllByText(/INS_022/).length).toBeGreaterThan(0)
+    fireEvent.click(screen.getByText(/Sample-level changes/))
+    expect(screen.getByText('Changed · 3 → 3')).toBeInTheDocument()
   })
 })
 

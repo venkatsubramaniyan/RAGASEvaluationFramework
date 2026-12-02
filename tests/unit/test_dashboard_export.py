@@ -477,3 +477,198 @@ def test_export_writes_versioned_json_atomically(tmp_path):
     assert json.loads(output.read_text(encoding="utf-8"))["schema_version"] == 1
     assert exported["schema_version"] == 1
     assert list(output.parent.iterdir()) == [output]
+
+
+def test_experiment_comparison_export_is_sanitized_and_compatible(tmp_path):
+    metrics = (
+        "context_precision", "context_recall", "faithfulness",
+        "answer_relevancy", "answer_correctness",
+    )
+    metric_summary = {
+        "paired_sample_count": 1,
+        "baseline_paired_mean": 0.9,
+        "experiment_paired_mean": 0.7,
+        "mean_delta": -0.2,
+        "improvements": 0,
+        "regressions": 1,
+        "unchanged": 0,
+        "delta_status": "comparable",
+    }
+
+    def index(chunk_size: int, name: str) -> dict:
+        return {
+            "collection_name": name,
+            "collection_id": f"collection-{name}",
+            "persist_directory": "C:\\private\\API_KEY_SHOULD_NOT_EXPORT",
+            "index_fingerprint": "a" * 64 if chunk_size == 500 else "b" * 64,
+            "indexed_content_sha256": "c" * 64,
+            "indexed_chunk_count": 1,
+            "source_documents": [{"name": "policy.pdf", "sha256": "d" * 64}],
+            "embedding_model": "text-embedding-3-small",
+            "embedding_dimensions": 1536,
+            "chunking": {
+                "chunk_size": chunk_size,
+                "chunk_overlap": 100,
+                "encoding": "cl100k_base",
+            },
+            "distance_metric": "cosine",
+            "ingestion_run_id": f"ingest-{name}",
+            "retrieval_top_k": 3,
+        }
+
+    def telemetry(cost: str) -> dict:
+        return {
+            "artifact_status": "available",
+            "status": "completed",
+            "history_complete": True,
+            "totals": _totals(cost),
+            "execution_duration_seconds": 1.5,
+            "sample_latency_seconds": {
+                "sample_count": 1, "mean": 1.5, "p50": 1.5, "p95": 1.5, "maximum": 1.5,
+            },
+            "events_status": "available",
+        }
+
+    def generation(run_id: str, dataset_hash: str, fingerprint: str) -> dict:
+        return {
+            "run_id": run_id,
+            "dataset_hash": dataset_hash,
+            "sample_count": 1,
+            "provenance_sha256": "e" * 64,
+            "index_fingerprint": fingerprint,
+            "telemetry": telemetry("0.20"),
+        }
+
+    def scoring(run_id: str) -> dict:
+        return {
+            "run_id": run_id,
+            "model": "gpt-4o",
+            "status": "completed",
+            "complete": True,
+            "summary_status": "consistent",
+            "results_status": "available",
+            "completed_samples": 1,
+            "failed_samples": 0,
+            "missing_samples": 0,
+            "duration_seconds": 2.0,
+            "aggregate_scores": {metric: 0.7 for metric in metrics},
+            "telemetry": telemetry("0.30"),
+        }
+
+    change = {
+        "baseline_score": 0.9,
+        "experiment_score": 0.7,
+        "delta": -0.2,
+        "status": "regressed",
+    }
+    report = {
+        "schema_version": 1,
+        "artifact_type": "experiment_comparison",
+        "experiment_id": "r8-synthetic",
+        "created_at": "2026-12-02T00:00:00Z",
+        "comparison_status": "complete",
+        "experiment_type": "chunking",
+        "dataset": {
+            "split": "development",
+            "sample_count": 1,
+            "golden_dataset_sha256": "1" * 64,
+            "baseline_dataset_sha256": "2" * 64,
+            "experiment_dataset_sha256": "3" * 64,
+            "paired_sample_count": 1,
+        },
+        "metric_order": list(metrics),
+        "configuration": {
+            side: {
+                "chunking": {
+                    "chunk_size": size,
+                    "chunk_overlap": 100,
+                    "encoding": "cl100k_base",
+                },
+                "retrieval_top_k": 3,
+                "generation_max_output_tokens": 1200,
+                "generation_prompt_sha256": "f" * 64,
+            }
+            for side, size in (("baseline", 500), ("experiment", 1000))
+        },
+        "index_strategy": "new_isolated_index",
+        "indexes": {"baseline": index(500, "base"), "experiment": index(1000, "exp")},
+        "runs": {
+            "baseline_generation": generation("base-gen", "2" * 64, "a" * 64),
+            "experiment_generation": generation("exp-gen", "3" * 64, "b" * 64),
+            "baseline_scoring": scoring("base-score"),
+            "experiment_scoring": scoring("exp-score"),
+        },
+        "aggregate_metrics": {metric: metric_summary for metric in metrics},
+        "critical_scenarios": {
+            "sample_count": 1,
+            "regressed_sample_ids": ["INS_022"],
+            "improved_sample_ids": [],
+            "mixed_change_sample_ids": [],
+            "metrics": {metric: metric_summary for metric in metrics},
+        },
+        "per_sample": [{
+            "sample_id": "INS_022",
+            "category": "coverage",
+            "scenario_type": "policy",
+            "severity": "critical",
+            "baseline_scored": True,
+            "experiment_scored": True,
+            "metrics": {metric: change for metric in metrics},
+            "critical_regressed": True,
+            "response_changed": True,
+            "baseline_response_sha256": "4" * 64,
+            "experiment_response_sha256": "5" * 64,
+            "retrieved_contexts_changed": True,
+            "baseline_context_count": 3,
+            "experiment_context_count": 3,
+            "added_context_sha256": [],
+            "removed_context_sha256": [],
+            "added_chunk_ids": [],
+            "removed_chunk_ids": [],
+            "response": "PRIVATE_GENERATED_ANSWER",
+            "retrieved_contexts": ["PRIVATE_RETRIEVED_CONTEXT"],
+        }],
+        "resources": {
+            side: {
+                component: telemetry("0.1")
+                for component in ("index_ingestion", "generation", "evaluation")
+            }
+            for side in ("baseline", "experiment")
+        },
+        "costs": {
+            "baseline": {
+                "index_ingestion": {"cost_usd": "0.10", "cost_complete": True},
+                "generation": {"cost_usd": "0.20", "cost_complete": True},
+                "evaluation": {"cost_usd": "0.30", "cost_complete": True},
+                "end_to_end_cost_usd": "0.60",
+                "end_to_end_cost_complete": True,
+            },
+            "experiment": {
+                "index_ingestion": {"cost_usd": "0.10", "cost_complete": True},
+                "generation": {"cost_usd": "0.20", "cost_complete": True},
+                "evaluation": {"cost_usd": "0.30", "cost_complete": True},
+                "end_to_end_cost_usd": "0.60",
+                "end_to_end_cost_complete": True,
+                "incremental_cost_usd": "0.60",
+                "incremental_cost_complete": True,
+                "index_reused": False,
+            },
+        },
+    }
+    artifact = (
+        tmp_path / "reports" / "metrics" / "experiment_comparisons" / "r8.json"
+    )
+    _write_json(artifact, report)
+
+    data = build_dashboard_data(tmp_path)
+
+    assert len(data["experiment_comparisons"]) == 1
+    exported = data["experiment_comparisons"][0]
+    assert exported["aggregate_metrics"]["faithfulness"]["mean_delta"] == -0.2
+    assert exported["critical_scenarios"]["regressed_sample_ids"] == ["INS_022"]
+    assert exported["resources"]["experiment"]["generation"]["totals"]["total_tokens"] == 12
+    assert exported["costs"]["experiment"]["incremental_cost_usd"] == "0.60"
+    serialized = json.dumps(exported)
+    assert "PRIVATE_GENERATED_ANSWER" not in serialized
+    assert "PRIVATE_RETRIEVED_CONTEXT" not in serialized
+    assert "API_KEY_SHOULD_NOT_EXPORT" not in serialized

@@ -23,6 +23,7 @@ htmlcov/
 data/vector_store/
 data/vector_store-r3-smoke-20261201-1920/
 data/vector_store-r5-development-20261201/
+data/vector_store-r8-chunk-1000-20261202/
 
 # Local smoke-test configuration
 config/rag-r3-smoke-20261201-1920.yaml

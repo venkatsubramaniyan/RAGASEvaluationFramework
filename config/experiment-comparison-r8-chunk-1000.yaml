@@ -1,0 +1,15 @@
+schema_version: 1
+experiment_id: r8_chunk1000_vs_r5_baseline
+experiment_type: chunking
+baseline_evaluation_config_path: config/evaluation-r5-development-gpt4o.yaml
+experiment_evaluation_config_path: config/evaluation-r8-chunk-1000.yaml
+baseline_generation_run_id: r5_dev_gen_20261201
+baseline_scoring_run_id: r5_dev_gpt4o_20261201
+experiment_generation_run_id: r8_chunk1000_gen_20261202
+experiment_scoring_run_id: r8_chunk1000_gpt4o_20261202
+expected_sample_count: 35
+dataset_split: development
+expected_generation_model: gpt-4o-mini
+expected_embedding_model: text-embedding-3-small
+expected_judge_model: gpt-4o
+output_path: reports/metrics/experiment_comparisons/r8_chunk1000_vs_r5_baseline.json

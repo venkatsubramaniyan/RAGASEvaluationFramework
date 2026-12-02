@@ -426,3 +426,104 @@ command above, then start the dashboard as described in the preceding section.
 Comparison and quality-gate outputs are included in the exported snapshot with
 an allowlisted projection; raw answers, contexts, and unknown fields from those
 reports are not copied into these new report sections.
+
+## Assignment 2: controlled RAG experiments (Requirements 8–10)
+
+The prepared experiments compare against the existing Requirement 5
+development baseline without changing it:
+
+| Run | Chunk size / overlap | Retrieval Top K | Index action |
+| --- | --- | ---: | --- |
+| Requirement 5 baseline | 500 / 100 | 3 | Reuse the already verified baseline index |
+| Experiment A — chunking | 1000 / 100 | 3 | Build a new isolated index and manifest |
+| Experiment B — retrieval | 500 / 100 | 5 | Reuse the verified baseline index; do not ingest |
+
+All use the same 35 development questions and golden references,
+`gpt-4o-mini` generation, `text-embedding-3-small` embeddings, GPT-4o as the
+primary judge, and the same five existing metrics. Experiment configs have
+separate generation/scoring run IDs, checkpoints and telemetry. They retain
+resume support. Generation is not guaranteed to be deterministic; provider
+behavior, execution timing and other uncontrolled variation can affect output.
+The comparator checks ordered sample identity, golden fields, dataset hashes,
+retrieved-context and answer fingerprints, provenance, index identity, metric
+pairing and telemetry completeness. It does not infer a quality win from scores
+alone. Raw answers and retrieved text are not copied into the comparison report
+or dashboard comparison projection.
+
+Before any billable execution, inspect the execution configs and run the
+offline identity check:
+
+```powershell
+uv run python -c "from utils.config_loader import load_config; from config.experiment_comparison_schemas import ExperimentComparisonConfig; from utils.experiment_comparison import validate_experiment_configuration; [print(validate_experiment_configuration(load_config(path, ExperimentComparisonConfig))) for path in ('config/experiment-comparison-r8-chunk-1000.yaml', 'config/experiment-comparison-r9-top-k-5.yaml')]"
+```
+
+The prepared comparison and advisory quality-gate configs are:
+`config/experiment-comparison-r8-chunk-1000.yaml`,
+`config/experiment-comparison-r9-top-k-5.yaml`,
+`config/quality-gates-r8-chunk-1000.yaml`, and
+`config/quality-gates-r9-top-k-5.yaml`. Gate thresholds are unchanged from the
+Requirement 5 proposal, remain unapproved, and are not enforced.
+
+### Completed experiment results (2026-12-02)
+
+Both experiments ran after explicit approval against all 35 ordered
+development samples. R8 and R9 each have 35 completed scores for all five
+metrics. The existing baseline dataset, results and index were preserved.
+
+| Metric | Baseline | R8 mean (delta) | R8 improved / regressed | R9 mean (delta) | R9 improved / regressed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Context precision | 0.7595 | 0.7905 (+0.0310) | 9 / 9 | 0.7621 (+0.0025) | 4 / 2 |
+| Context recall | 0.8714 | 0.8571 (-0.0143) | 3 / 3 | 0.8857 (+0.0143) | 1 / 0 |
+| Faithfulness | 0.8645 | 0.8007 (-0.0638) | 4 / 9 | 0.8595 (-0.0050) | 4 / 5 |
+| Answer relevancy | 0.7735 | 0.7905 (+0.0171) | 13 / 16 | 0.7804 (+0.0070) | 15 / 13 |
+| Answer correctness | 0.6142 | 0.6230 (+0.0088) | 18 / 15 | 0.5899 (-0.0243) | 17 / 15 |
+
+R8 improved aggregate precision but reduced faithfulness. R9 improved
+aggregate recall but reduced answer correctness. Sample-level directions are
+mixed; these exploratory runs do not establish statistical superiority.
+**The provisional selected configuration remains the baseline: 500-token
+chunks, 100-token overlap, Top K 3.**
+
+Critical-scenario review:
+
+- **INS_022:** Both experiments retrieved the menopause clause and generated
+  the 24-month waiting period and 25% sublimit; the baseline retrieval missed
+  that evidence.
+- **INS_032:** Both experiments still answered that domiciliary care is
+  covered when no hospital room is available. Neither retrieved the decisive
+  exclusion, so the answer remains incorrect.
+- **INS_034:** R9 retrieved the clause allowing reimbursement papers after a
+  cashless facility denial, but the answer still abstained as insufficient
+  information. This scenario remains unresolved.
+
+The advisory gates failed overall. R8 had 8/35 individual samples pass,
+1/5 aggregate metrics pass, and 1/19 critical samples pass. R9 had 6/35,
+2/5, and 1/19 pass respectively. Thresholds remain unchanged, provisional,
+unapproved and unenforced.
+
+Recorded known incremental costs were **$3.85749349**: $0.00046852 for the
+R8 index ingestion, $0.01113719 for R8 generation, $0.01096964 for R9
+generation, $1.81461930 for R8 scoring, and $2.02029884 for R9 scoring.
+R9 reused the baseline index. These are known telemetry estimates, not a
+guaranteed provider-billed total. Scoring history is complete, but
+`usage_complete` and `cost_complete` are false for both experiment runs:
+three retried network-error attempts have no recorded usage or cost. Missing
+amounts remain unknown and are not imputed.
+
+The paired reports are
+`reports/metrics/experiment_comparisons/r8_chunk1000_vs_r5_baseline.json` and
+`reports/metrics/experiment_comparisons/r9_topk5_vs_r5_baseline.json`.
+Quality-gate reports are stored under `quality_gates/results/`. The dashboard
+export includes both comparisons and keeps telemetry completeness visible.
+Do not rerun billable stages or overwrite these artifacts without separate
+authorization.
+
+Experiment B's generation validator confirms reuse of the baseline manifest
+and actual collection; it does not rebuild the index. The comparison reports
+paired metric changes, per-sample improvements/regressions, critical-scenario
+indicators, answer/context fingerprints, token/cost/call/retry/duration
+telemetry and provenance. Run telemetry may be incomplete; unknown usage and
+cost remain unknown. Repeatability and judge variability cannot be estimated
+from one run per configuration. The dashboard comparison page presents these
+as evidence for review, not an automatic declaration that either experiment
+is better.
