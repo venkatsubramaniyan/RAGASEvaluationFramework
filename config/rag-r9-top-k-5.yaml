@@ -1,0 +1,23 @@
+version: "1.0"
+
+documents_dir: data/documents
+
+chunking:
+  chunk_size: 500
+  chunk_overlap: 100
+  encoding: cl100k_base
+
+vector_store:
+  persist_directory: data/vector_store-r5-development-20261201
+  collection_name: insurance_policies_r5_dev_500
+  distance_metric: cosine
+
+retrieval:
+  top_k: 5
+
+embedding:
+  batch_size: 50
+
+generation:
+  max_output_tokens: 1000
+  prompt_path: config/generation_prompt.txt

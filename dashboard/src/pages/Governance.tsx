@@ -5,14 +5,16 @@ import { formatCount, formatDuration, formatMoney, formatScore } from '../lib/fo
 import type {
   DashboardData,
   DashboardRun,
+  ExperimentComparisonReport,
   JudgeComparisonReport,
   QualityGateMetricResult,
   QualityGateResult,
 } from '../types'
 
-export function ComparePage({ runs, reports = [] }: {
+export function ComparePage({ runs, reports = [], experiments = [] }: {
   runs: DashboardRun[]
   reports?: JudgeComparisonReport[]
+  experiments?: ExperimentComparisonReport[]
 }) {
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const selected = runs.filter((run) => selectedIds.includes(run.run_id))
@@ -56,7 +58,8 @@ export function ComparePage({ runs, reports = [] }: {
     <>
       <PageHeading title="Experiment comparison" description="Compare scoring runs without hiding dataset or configuration mismatches." />
       {reports.map((report) => <JudgeComparisonPanel key={report.comparison_id ?? report.artifact_path} report={report} />)}
-      {runs.length < 2 && reports.length === 0 && <div className="notice">Only one evaluation run is currently available. Export additional historical runs to compare experiments.</div>}
+      {experiments.map((report) => <ExperimentComparisonPanel key={report.experiment_id} report={report} />)}
+      {runs.length < 2 && reports.length === 0 && experiments.length === 0 && <div className="notice">Only one evaluation run is currently available. Export additional historical runs to compare experiments.</div>}
       <Panel title="Select evaluation runs" subtitle="At least two runs are needed to compare metrics">
         <div className="check-list">
           {runs.map((run) => (
@@ -113,6 +116,172 @@ export function ComparePage({ runs, reports = [] }: {
         </>
       )}
     </>
+  )
+}
+
+function ExperimentComparisonPanel({ report }: { report: ExperimentComparisonReport }) {
+  const resources = report.resources
+  const costs = report.costs
+  const sides = ['baseline', 'experiment'] as const
+  const components = ['index_ingestion', 'generation', 'evaluation'] as const
+  const changingSamples = report.per_sample.filter((sample) => (
+    sample.improved_metrics.length > 0 || sample.regressed_metrics.length > 0 ||
+    sample.retrieved_contexts_changed || sample.response_changed
+  ))
+  const criticalRegressions = report.critical_scenarios.regressed_sample_ids
+  const tokenCount = (side: (typeof sides)[number], component: (typeof components)[number]) => {
+    const telemetry = resources[side]?.[component]
+    const totals = telemetry?.totals
+    return totals?.total_tokens
+  }
+  const costValue = (side: (typeof sides)[number], component: (typeof components)[number]) => {
+    return costs[side]?.[component]?.cost_usd ?? null
+  }
+  const calls = (
+    side: (typeof sides)[number],
+    component: (typeof components)[number],
+    key: 'logical_llm_calls' | 'embedding_calls',
+  ) => {
+    const telemetry = resources[side]?.[component]
+    const totals = telemetry?.totals
+    return totals?.[key]
+  }
+  const deltaLabel = (delta: number | null) => delta == null
+    ? 'Not calculated'
+    : `${delta >= 0 ? '+' : ''}${(delta * 100).toFixed(2)} pp`
+
+  return (
+    <Panel
+      title={`${report.experiment_id} · ${report.experiment_type} experiment`}
+      subtitle={`${report.artifact_path} · ${formatCount(report.dataset.paired_sample_count)} paired samples`}
+    >
+      <div className="status-row">
+        <StatusBadge status={report.comparison_status} />
+        <span className="status-badge">{report.experiment_type === 'chunking' ? 'Chunk size' : 'Retrieval Top K'} is the controlled variable</span>
+        <span className="status-badge">Index: {report.index_strategy.replaceAll('_', ' ')}</span>
+        <span className="status-badge">No automatic quality verdict</span>
+      </div>
+      <p className="detail-text">
+        Baseline dataset <Identifier value={report.dataset.baseline_dataset_sha256} label="baseline dataset hash" length={14} />
+        {' '}· Experiment dataset <Identifier value={report.dataset.experiment_dataset_sha256} label="experiment dataset hash" length={14} />
+      </p>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead><tr><th>Metric</th><th>Baseline mean</th><th>Experiment mean</th><th>Paired Δ</th><th>Improved</th><th>Regressed</th><th>Unchanged</th><th>Coverage</th></tr></thead>
+          <tbody>{report.metric_order.map((metric) => {
+            const item = report.aggregate_metrics[metric]
+            return <tr key={metric}>
+              <td>{metricLabel(metric)}</td>
+              <td>{formatScore(item?.baseline_paired_mean)}</td>
+              <td>{formatScore(item?.experiment_paired_mean)}</td>
+              <td>{deltaLabel(item?.mean_delta ?? null)}</td>
+              <td>{formatCount(item?.improvements)}</td>
+              <td>{formatCount(item?.regressions)}</td>
+              <td>{formatCount(item?.unchanged)}</td>
+              <td>{formatCount(item?.paired_sample_count)} · {item?.delta_status ?? 'unknown'}</td>
+            </tr>
+          })}</tbody>
+        </table>
+      </div>
+      <div className="detail-section">
+        <h3>Controlled configuration and index provenance</h3>
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead><tr><th>Setting</th><th>Baseline</th><th>Experiment</th></tr></thead>
+            <tbody>
+              <tr><td>Chunk size / overlap</td>
+                <td>{report.configuration.baseline.chunking.chunk_size} / {report.configuration.baseline.chunking.chunk_overlap}</td>
+                <td>{report.configuration.experiment.chunking.chunk_size} / {report.configuration.experiment.chunking.chunk_overlap}</td>
+              </tr>
+              <tr><td>Retrieval Top K</td><td>{report.configuration.baseline.retrieval_top_k}</td><td>{report.configuration.experiment.retrieval_top_k}</td></tr>
+              <tr><td>Index fingerprint</td>
+                <td><Identifier value={report.indexes.baseline.index_fingerprint} label="baseline index fingerprint" length={14} /></td>
+                <td><Identifier value={report.indexes.experiment.index_fingerprint} label="experiment index fingerprint" length={14} /></td>
+              </tr>
+              <tr><td>Indexed chunks</td>
+                <td>{formatCount(report.indexes.baseline.indexed_chunk_count)}</td>
+                <td>{formatCount(report.indexes.experiment.indexed_chunk_count)}</td>
+              </tr>
+              <tr><td>Generation / scoring runs</td>
+                <td><Identifier value={report.runs.baseline_generation.run_id} label="baseline generation run" length={14} /> · <Identifier value={report.runs.baseline_scoring.run_id} label="baseline scoring run" length={14} /></td>
+                <td><Identifier value={report.runs.experiment_generation.run_id} label="experiment generation run" length={14} /> · <Identifier value={report.runs.experiment_scoring.run_id} label="experiment scoring run" length={14} /></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div className="detail-section">
+        <h3>Token, call, cost and duration comparison</h3>
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead><tr><th>Component</th><th>Baseline tokens / LLM / embedding / retries</th><th>Experiment tokens / LLM / embedding / retries</th><th>Baseline cost</th><th>Experiment cost</th><th>Duration</th></tr></thead>
+            <tbody>{components.map((component) => (
+              <tr key={component}>
+                <td>{component.replaceAll('_', ' ')}</td>
+                {sides.map((side) => {
+                  const retryTotals = resources[side]?.[component]?.totals
+                  const duration = resources[side]?.[component]?.execution_duration_seconds
+                  return <td key={side}>
+                    {formatCount(tokenCount(side, component))} / {formatCount(calls(side, component, 'logical_llm_calls'))} / {formatCount(calls(side, component, 'embedding_calls'))} / {formatCount(retryTotals?.http_retries)}
+                    {side === 'baseline' && <span className="sr-only"> baseline</span>}
+                    {side === 'experiment' && <span className="sr-only"> experiment</span>}
+                    {typeof duration === 'number' && <div className="context-meta">{formatDuration(duration)}</div>}
+                  </td>
+                })}
+                <td>{formatMoney(costValue('baseline', component))}</td>
+                <td>{formatMoney(costValue('experiment', component))}</td>
+                <td>{formatDuration(component === 'evaluation'
+                  ? report.runs.baseline_scoring.duration_seconds
+                  : report.runs.baseline_generation.telemetry.execution_duration_seconds)} / {formatDuration(component === 'evaluation'
+                  ? report.runs.experiment_scoring.duration_seconds
+                  : report.runs.experiment_generation.telemetry.execution_duration_seconds)}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+        <p className="detail-text">
+          Total estimated cost: baseline {formatMoney(costs.baseline?.end_to_end_cost_usd)} · experiment {formatMoney(costs.experiment?.end_to_end_cost_usd)}.
+          {' '}Incremental experiment cost {formatMoney(costs.experiment?.incremental_cost_usd)}; completeness depends on all component telemetry.
+          {costs.experiment?.index_reused === true && ' Baseline index ingestion is historical and excluded from incremental cost.'}
+        </p>
+      </div>
+      <div className="notice">
+        <StatusBadge status={criticalRegressions.length ? 'failed' : 'completed'} />
+        {' '}
+        Critical scenarios: {formatCount(report.critical_scenarios.sample_count)} · {formatCount(report.critical_scenarios.improved_sample_ids.length)} improved · {formatCount(criticalRegressions.length)} regressed.
+        {criticalRegressions.length > 0 && <> Regression indicators: {criticalRegressions.join(', ')}</>}
+        {' '}Score changes are not proof of answer-quality change; manually review original evidence and answers.
+      </div>
+      <details className="detail-section">
+        <summary>Sample-level changes · {formatCount(changingSamples.length)} changed of {formatCount(report.per_sample.length)}</summary>
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead><tr><th>Sample</th><th>Severity</th><th>Metric changes</th><th>Retrieved contexts</th><th>Answer changed</th><th>Critical regression</th></tr></thead>
+            <tbody>{changingSamples.map((sample) => (
+              <tr key={sample.sample_id}>
+                <td><Identifier value={sample.sample_id} label="sample ID" length={18} /></td>
+                <td>{sample.severity ?? 'Unknown'}</td>
+                <td>{(() => {
+                  const changedMetrics = report.metric_order.filter((metric) => (
+                    sample.metrics[metric]?.status !== 'unchanged' &&
+                    sample.metrics[metric]?.status !== 'not_evaluated'
+                  ))
+                  return changedMetrics.length
+                    ? changedMetrics.map((metric) => (
+                      <div key={metric}>{metricLabel(metric)} {deltaLabel(sample.metrics[metric]?.delta ?? null)}</div>
+                    ))
+                    : 'No paired score change'
+                })()}</td>
+                <td>{sample.retrieved_contexts_changed ? `Changed · ${sample.baseline_context_count} → ${sample.experiment_context_count}` : 'Unchanged'}</td>
+                <td>{sample.response_changed ? 'Changed' : 'Unchanged'}</td>
+                <td>{sample.critical_regressed ? 'Yes' : 'No'}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+          {changingSamples.length === 0 && <p className="detail-text">No paired sample changes are available.</p>}
+        </div>
+      </details>
+    </Panel>
   )
 }
 

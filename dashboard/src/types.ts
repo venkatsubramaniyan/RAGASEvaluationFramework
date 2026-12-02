@@ -355,6 +355,195 @@ export interface JudgeComparisonReport {
   }>
 }
 
+export interface ExperimentMetricChange {
+  baseline_score: number | null
+  experiment_score: number | null
+  delta: number | null
+  status: 'improved' | 'regressed' | 'unchanged' | 'not_evaluated'
+}
+
+export interface ExperimentMetricSummary {
+  paired_sample_count: number
+  baseline_paired_mean: number | null
+  experiment_paired_mean: number | null
+  mean_delta: number | null
+  improvements: number
+  regressions: number
+  unchanged: number
+  delta_status: 'comparable' | 'incomplete_pair_coverage'
+}
+
+export interface ExperimentSampleComparison {
+  sample_id: string
+  category: string | null
+  scenario_type: string | null
+  severity: string | null
+  baseline_scored: boolean
+  experiment_scored: boolean
+  metrics: Record<string, ExperimentMetricChange>
+  improved_metrics: string[]
+  regressed_metrics: string[]
+  critical_improved: boolean
+  critical_regressed: boolean
+  response_changed: boolean
+  baseline_response_sha256: string | null
+  experiment_response_sha256: string | null
+  response_length_chars_delta: number
+  retrieved_contexts_changed: boolean
+  baseline_context_count: number
+  experiment_context_count: number
+  retrieved_context_count_delta: number
+  added_context_sha256: string[]
+  removed_context_sha256: string[]
+  added_chunk_ids: string[]
+  removed_chunk_ids: string[]
+  evidence_assessment: string
+}
+
+export interface ExperimentTelemetry {
+  artifact_status: string
+  status: string
+  history_complete: boolean | null
+  totals: Totals | null
+  execution_duration_seconds: number | null
+  sample_latency_seconds: {
+    sample_count: number
+    mean: number
+    p50: number
+    p95: number
+    maximum: number
+  } | null
+  events_status?: string
+  metric_usage?: Record<string, {
+    totals: Totals | null
+    execution_count: number
+    failed_executions: number
+    duration_seconds: number | null
+  }>
+}
+
+export interface ExperimentScoringRun {
+  run_id: string
+  model: string | null
+  status: string
+  complete: boolean
+  summary_status: string
+  results_status: string
+  completed_samples: number
+  failed_samples: number
+  missing_samples: number
+  duration_seconds: number | null
+  aggregate_scores: Record<string, number | null>
+  telemetry: ExperimentTelemetry
+}
+
+export interface ExperimentIndexSummary {
+  collection_name: string | null
+  collection_id: string | null
+  index_fingerprint: string
+  indexed_content_sha256: string
+  indexed_chunk_count: number | null
+  source_documents: Array<{ name: string; sha256: string }>
+  embedding_model: string | null
+  embedding_dimensions: number | null
+  chunking: { chunk_size: number; chunk_overlap: number; encoding: string }
+  distance_metric: string | null
+  ingestion_run_id: string | null
+  retrieval_top_k: number | null
+}
+
+export interface ExperimentCostComponent {
+  cost_usd: string | null
+  cost_complete: boolean
+}
+
+export interface ExperimentSideCosts {
+  index_ingestion?: ExperimentCostComponent
+  generation?: ExperimentCostComponent
+  evaluation?: ExperimentCostComponent
+  end_to_end_cost_usd?: string | null
+  end_to_end_cost_complete?: boolean
+  incremental_index_cost_usd?: string | null
+  incremental_cost_usd?: string | null
+  incremental_cost_complete?: boolean
+  index_reused?: boolean
+}
+
+export interface ExperimentComparisonReport {
+  schema_version: number
+  artifact_type: 'experiment_comparison'
+  artifact_path: string
+  experiment_id: string
+  created_at: string | null
+  comparison_status: 'complete' | 'incomplete'
+  experiment_type: 'chunking' | 'retrieval'
+  dataset: {
+    split: string
+    sample_count: number
+    golden_dataset_sha256: string
+    baseline_dataset_sha256: string
+    experiment_dataset_sha256: string
+    paired_sample_count: number
+  }
+  metric_order: string[]
+  configuration: {
+    baseline: {
+      chunking: { chunk_size: number; chunk_overlap: number; encoding: string }
+      retrieval_top_k: number
+      generation_max_output_tokens: number
+      generation_prompt_sha256: string
+    }
+    experiment: {
+      chunking: { chunk_size: number; chunk_overlap: number; encoding: string }
+      retrieval_top_k: number
+      generation_max_output_tokens: number
+      generation_prompt_sha256: string
+    }
+  }
+  index_strategy: 'new_isolated_index' | 'reuse_verified_baseline_index'
+  indexes: {
+    baseline: ExperimentIndexSummary
+    experiment: ExperimentIndexSummary
+  }
+  runs: {
+    baseline_generation: {
+      run_id: string
+      dataset_hash: string
+      sample_count: number
+      provenance_sha256: string
+      index_fingerprint: string
+      telemetry: ExperimentTelemetry
+    }
+    experiment_generation: {
+      run_id: string
+      dataset_hash: string
+      sample_count: number
+      provenance_sha256: string
+      index_fingerprint: string
+      telemetry: ExperimentTelemetry
+    }
+    baseline_scoring: ExperimentScoringRun
+    experiment_scoring: ExperimentScoringRun
+  }
+  aggregate_metrics: Record<string, ExperimentMetricSummary>
+  critical_scenarios: {
+    sample_count: number
+    regressed_sample_ids: string[]
+    improved_sample_ids: string[]
+    mixed_change_sample_ids: string[]
+    metrics: Record<string, ExperimentMetricSummary>
+  }
+  per_sample: ExperimentSampleComparison[]
+  resources: Partial<Record<'baseline' | 'experiment', Record<string, ExperimentTelemetry>>>
+  costs: Partial<Record<'baseline' | 'experiment', ExperimentSideCosts>>
+  interpretation: {
+    automatic_quality_verdict: null
+    evidence_assessment: string
+    note: string
+    review_categories: string[]
+  }
+}
+
 export interface DashboardData {
   schema_version: number
   exported_at: string
@@ -372,6 +561,7 @@ export interface DashboardData {
     results?: QualityGateResult[]
   }
   judge_comparisons?: JudgeComparisonReport[]
+  experiment_comparisons?: ExperimentComparisonReport[]
   diagnostics: Array<{ severity: string; code: string; path: string; message: string }>
 }
 
