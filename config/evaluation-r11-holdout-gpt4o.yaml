@@ -1,0 +1,30 @@
+version: "1.0"
+
+dataset_config_path: config/dataset.yaml
+rag_config_path: config/rag-r5-development.yaml
+
+generation:
+  split: holdout
+  sample_limit: null
+  output_directory: data/evaluation_datasets
+  run_id: r11_holdout_gen_20261202
+  resume: true
+  concurrency: 1
+
+scoring:
+  input_path: data/evaluation_datasets/r11_holdout_gen_20261202.jsonl
+  output_directory: reports/metrics
+  run_id: r11_holdout_gpt4o_20261202
+  resume: true
+  judge_model_env: JUDGE_MODEL_GPT4O
+  embedding_model_env: EMBEDDING_MODEL
+  metrics:
+    - context_precision
+    - context_recall
+    - faithfulness
+    - answer_relevancy
+    - answer_correctness
+  sample_concurrency: 5
+  metric_concurrency: 5
+  max_concurrent_metric_tasks: 10
+  shutdown_grace_seconds: 30

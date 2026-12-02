@@ -219,13 +219,23 @@ describe('quality gate and captured judge reports', () => {
       diagnostics: [],
     } as DashboardData
 
-    render(<QualityPage data={data} />)
+    const { rerender } = render(<QualityPage data={data} />)
 
     expect(screen.getByText('Sample level: pass')).toBeInTheDocument()
     expect(screen.getByText('Aggregate level: pass')).toBeInTheDocument()
     expect(screen.getByText('Critical level: pass')).toBeInTheDocument()
     expect(screen.getByText('Not enforced')).toBeInTheDocument()
     expect(screen.getByText('sample-critical')).toBeInTheDocument()
+    expect(screen.getByText(/Development dataset/)).toBeInTheDocument()
+
+    rerender(<QualityPage data={{
+      ...data,
+      quality_gates: {
+        ...data.quality_gates,
+        results: [{ ...result, dataset: { ...result.dataset, split: 'holdout' } }],
+      },
+    }} />)
+    expect(screen.getByText(/Holdout dataset/)).toBeInTheDocument()
   })
 
   it('renders structured paired judge deltas and their interpretation', () => {

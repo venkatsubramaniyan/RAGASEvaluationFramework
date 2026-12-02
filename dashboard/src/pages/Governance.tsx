@@ -11,6 +11,16 @@ import type {
   QualityGateResult,
 } from '../types'
 
+function datasetSplitLabel(run: DashboardRun): string {
+  const manifest = run.manifest ?? {}
+  const split = manifest.split
+  if (typeof split === 'string') return split
+  const splits = manifest.splits
+  return Array.isArray(splits) && splits.length === 1 && typeof splits[0] === 'string'
+    ? splits[0]
+    : 'Unknown'
+}
+
 export function ComparePage({ runs, reports = [], experiments = [] }: {
   runs: DashboardRun[]
   reports?: JudgeComparisonReport[]
@@ -44,6 +54,7 @@ export function ComparePage({ runs, reports = [], experiments = [] }: {
         top_k: retrieval.top_k ?? 'unknown',
         index: run.index?.index_fingerprint ?? 'unknown',
       }
+
     }
     const refValues = values(ref)
     return Object.keys(refValues).filter((key) => selected.some((run) => values(run)[key as keyof typeof refValues] !== refValues[key as keyof typeof refValues]))
@@ -335,13 +346,14 @@ export function HistoryPage({ runs }: { runs: DashboardRun[] }) {
       {runs.length === 0 ? <Panel title="Run history"><EmptyPanel title="No runs exported" message="Run the exporter after a local ingestion, generation or scoring execution." /></Panel> : (
         <Panel title="Pipeline runs" subtitle={`${formatCount(runs.length)} run(s) discovered from local artifacts`}>
           <div className="table-wrap"><table className="data-table history-table">
-            <thead><tr><th>Run ID / pipeline</th><th>Attempts</th><th>Status</th><th>Model configuration</th><th>Samples</th><th>Failed samples</th><th>Resumed attempts</th><th>Duration</th><th>Tokens</th><th>Cost</th><th>Completeness</th></tr></thead>
+            <thead><tr><th>Run ID / pipeline</th><th>Dataset split</th><th>Attempts</th><th>Status</th><th>Model configuration</th><th>Samples</th><th>Failed samples</th><th>Resumed attempts</th><th>Duration</th><th>Tokens</th><th>Cost</th><th>Completeness</th></tr></thead>
             <tbody>{runs.map((run) => {
               const executions = Object.values(run.telemetry?.executions ?? {})
               const failedIds = run.telemetry_events?.filter((event) => event.event === 'sample' && event.status === 'failed').map((event) => String(event.sample_id ?? '')) ?? []
               const models = (run.manifest?.models ?? {}) as Record<string, unknown>
               return <tr key={`${run.pipeline}-${run.run_id}`}>
                 <td><Identifier value={run.run_id} label="run ID" length={22} /><br /><span className="context-meta">{run.pipeline}</span></td>
+                <td>{datasetSplitLabel(run)}</td>
                 <td>{formatCount(executions.length)}</td><td><StatusBadge status={run.status} /></td>
                 <td>{Object.values(models).filter((value): value is string => typeof value === 'string').join(', ') || 'Not recorded'}</td>
                 <td>{formatCount(run.samples.length || run.sample_ids?.length)}</td>
@@ -402,7 +414,7 @@ function QualityGatePanel({ result }: { result: QualityGateResult }) {
         </span>
       </div>
       <p className="detail-text">
-        Development dataset · {formatCount(result.dataset.sample_count)} samples · Judge {result.run.model ?? 'Unknown'} · Index <Identifier value={result.dataset.index_fingerprint} label="index fingerprint" length={14} />
+        {result.dataset.split === 'holdout' ? 'Holdout' : 'Development'} dataset · {formatCount(result.dataset.sample_count)} samples · Judge {result.run.model ?? 'Unknown'} · Index <Identifier value={result.dataset.index_fingerprint} label="index fingerprint" length={14} />
       </p>
       <div className="table-wrap">
         <table className="data-table">

@@ -678,7 +678,7 @@ def _safe_quality_gate_result(value: Any) -> dict[str, Any] | None:
         for item in (dataset_hash, fingerprint, provenance_hash)
     ):
         return None
-    if dataset.get("split") != "development":
+    if dataset.get("split") not in {"development", "holdout"}:
         return None
     safe_levels = {}
     for name in ("sample", "aggregate", "critical"):
@@ -796,7 +796,7 @@ def _safe_quality_gate_result(value: Any) -> dict[str, Any] | None:
         "metric_order": QUALITY_METRIC_ORDER,
         "dataset": {
             "sha256": dataset_hash,
-            "split": "development",
+            "split": dataset["split"],
             "sample_count": dataset.get("sample_count")
             if isinstance(dataset.get("sample_count"), int)
             and not isinstance(dataset.get("sample_count"), bool)

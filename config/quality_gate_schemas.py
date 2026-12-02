@@ -90,7 +90,7 @@ class QualityGateConfig(BaseModel):
     enforcement_enabled: bool = False
     approval: ApprovalConfig
     dataset_path: str = Field(min_length=1)
-    dataset_split: Literal["development"]
+    dataset_split: Literal["development", "holdout"]
     expected_sample_count: PositiveInt
     generation_run_id: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9_-]+$")
     results_directory: str = Field(min_length=1)
@@ -103,6 +103,8 @@ class QualityGateConfig(BaseModel):
     def validate_enforcement_state(self):
         if self.enforcement_enabled != self.approval.approved:
             raise ValueError("Quality gates can be enforced only after explicit approval")
+        if self.dataset_split == "holdout" and self.expected_sample_count != 15:
+            raise ValueError("Holdout quality gates must include all 15 samples")
         if self.status == "approved" and not self.approval.approved:
             raise ValueError("Approved status requires approval metadata")
         if self.status == "proposed" and self.approval.approved:
