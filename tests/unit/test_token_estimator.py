@@ -1,6 +1,14 @@
+import socket
+
 import pytest
 
 from utils.token_estimator import estimate_request_tokens
+
+
+def test_offline_network_guard_blocks_external_connections():
+    with socket.socket() as connection:
+        with pytest.raises(AssertionError, match="External network is disabled"):
+            connection.connect(("203.0.113.1", 443))
 
 
 def test_embedding_token_estimation():
