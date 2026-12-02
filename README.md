@@ -619,3 +619,66 @@ The findings warrant review of the missed policy clauses and the INS_041
 calculation error. The holdout results must not be used to tune the baseline or
 quality thresholds. No additional evaluation or API calls were performed
 after this frozen run.
+
+## Assignment 4: local orchestration and offline CI
+
+The orchestration CLI coordinates the existing ingestion, generation, scoring,
+quality-gate, and dashboard-export commands; ingestion is opt-in. The default
+`all` stage selection runs generation, scoring, quality gates, and dashboard
+export after configuration/environment and index preflight. Existing checkpoint
+manifests and locks remain authoritative for resume compatibility and concurrent
+run prevention. A failed stage stops subsequent work and returns a nonzero exit
+code. Advisory RAGAS failures are reported but do not fail the workflow unless
+the existing gate configuration is explicitly approved and enforcement is
+enabled.
+
+Validate repository schemas without requiring a source PDF or local execution
+artifacts:
+
+```powershell
+uv run python -m utils.validate_configs
+```
+
+Run a local preflight with the frozen holdout configuration. This checks local
+configuration, model-name environment variables, the holdout dataset, and the
+verified index; it does not start a pipeline or make API calls:
+
+```powershell
+$env:GENERATION_MODEL = "gpt-4o-mini"
+$env:EMBEDDING_MODEL = "text-embedding-3-small"
+$env:JUDGE_MODEL_GPT4O = "gpt-4o"
+uv run python -m pipelines.orchestrate_evaluation --config config/evaluation-r11-holdout-generation.yaml --dry-run
+```
+
+The dry run needs these model-name settings but does not require
+`OPENAI_API_KEY`.
+
+For an explicitly authorized local execution, select stages and provide both
+`--allow-api` and an operational allowance:
+
+```powershell
+uv run python -m pipelines.orchestrate_evaluation --config config/evaluation-r11-holdout-generation.yaml --stages generation,scoring,quality-gates,dashboard-export --allow-api --spending-allowance-usd 1.50
+```
+
+The allowance is an operator acknowledgement/stopping threshold, not a
+provider-side hard cap. Existing telemetry estimates usage and cost; the
+orchestrator does not guarantee that provider expenditure stays below the
+allowance. `ingestion` is excluded from `all`; add it explicitly only when a
+new, empty collection and the required source PDFs are available. An existing
+or incompatible collection is never silently rebuilt.
+
+The automatic GitHub Actions workflow runs offline CI on pull requests to
+`main` and pushes to `main`. It validates committed configuration schemas,
+runs Python tests with `live` tests deselected, runs frontend tests, TypeScript,
+lint and production build, and checks Git whitespace. It requires no API
+secrets, source policy PDF, generated datasets, telemetry, reports, or local
+vector stores. Its seven-day Actions artifact contains only test XML and the
+static dashboard build; those outputs do not contain evaluation datasets or
+run telemetry.
+
+A manual live GitHub Actions workflow is intentionally deferred. GitHub-hosted
+runners do not have the ignored source PDF, vector stores, datasets, or
+checkpoints, and this public repository has no approved secure provisioning or
+encrypted artifact-recovery design. Do not upload sensitive execution
+artifacts to Actions until that design is explicitly approved. The offline
+workflow never initiates live evaluation.
