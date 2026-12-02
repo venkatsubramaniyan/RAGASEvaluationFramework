@@ -247,6 +247,28 @@ def test_scoring_partial_resume_aggregates_and_completed_noop(setup_run):
     assert all(client.closed for client in state.clients)
 
 
+def test_scoring_resume_rejects_changed_judge_completion_budget(setup_run):
+    state = setup_run
+    generate(state)
+    set_config(state, "scoring", judge_max_completion_tokens=4096)
+    evaluate(state)
+
+    manifest_path = state.results.with_name("scoring.manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["judge_max_completion_tokens"] == 4096
+
+    scored_before_resume = list(state.scored)
+    set_config(
+        state,
+        "scoring",
+        resume=True,
+        judge_max_completion_tokens=2048,
+    )
+    with pytest.raises(ValueError, match="manifest is incompatible"):
+        evaluate(state)
+    assert state.scored == scored_before_resume
+
+
 @pytest.mark.parametrize("pipeline", ["generation", "scoring"])
 def test_resume_disabled_rejects_existing_run(setup_run, pipeline):
     state = setup_run

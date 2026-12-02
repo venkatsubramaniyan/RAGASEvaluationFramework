@@ -118,6 +118,7 @@ class ScoringConfig(BaseModel):
 
     judge_model_env: str = Field(min_length=1)
     embedding_model_env: str = Field(min_length=1)
+    judge_max_completion_tokens: PositiveInt | None = None
 
     metrics: list[MetricName] = Field(min_length=1)
 

@@ -1,0 +1,64 @@
+schema_version: 1
+proposal_id: r5_dev_quality_gates_20261202
+status: proposed
+enforcement_enabled: false
+approval:
+  approved: false
+  approved_by: null
+  approved_at: null
+
+dataset_path: data/evaluation_datasets/r5_dev_gen_20261201.jsonl
+dataset_split: development
+expected_sample_count: 35
+generation_run_id: r5_dev_gen_20261201
+results_directory: reports/metrics
+output_directory: quality_gates/results
+
+# These are provisional discussion recommendations, not approved gates.
+sample:
+  minimum_scores:
+    context_precision: 0.60
+    context_recall: 0.60
+    faithfulness: 0.70
+    answer_relevancy: 0.60
+    answer_correctness: 0.70
+  rationales:
+    context_precision: "Proposed per-sample floor to flag weak evidence selection."
+    context_recall: "Proposed per-sample floor to surface missed reference evidence."
+    faithfulness: "Proposed higher floor to flag unsupported generated claims."
+    answer_relevancy: "Proposed per-sample floor to flag answers that miss the question."
+    answer_correctness: "Proposed higher floor to flag factual disagreement with references."
+
+aggregate:
+  minimum_scores:
+    context_precision: 0.80
+    context_recall: 0.80
+    faithfulness: 0.85
+    answer_relevancy: 0.80
+    answer_correctness: 0.80
+  rationales:
+    context_precision: "Proposed run-level target for consistently relevant retrieved evidence."
+    context_recall: "Proposed run-level target for reference evidence coverage."
+    faithfulness: "Proposed stricter aggregate target for grounded responses."
+    answer_relevancy: "Proposed run-level target for responsive answers."
+    answer_correctness: "Proposed run-level target for reference-aligned factual answers."
+
+critical:
+  severity_values:
+    - critical
+  minimum_scores:
+    context_precision: 0.85
+    context_recall: 0.90
+    faithfulness: 0.90
+    answer_relevancy: 0.85
+    answer_correctness: 0.90
+  rationales:
+    context_precision: "Proposed stricter evidence-selection floor for critical samples."
+    context_recall: "Proposed strict floor to retain policy conditions and exclusions."
+    faithfulness: "Proposed strict grounding floor to flag unsupported critical answers."
+    answer_relevancy: "Proposed critical-sample floor for directly addressing the question."
+    answer_correctness: "Proposed strict factual-correctness floor for critical samples."
+  business_checks:
+    factual_correctness: answer_correctness
+    policy_conditions: context_recall
+    unsupported_answer_grounding: faithfulness

@@ -112,6 +112,10 @@ async def _run_evaluation(config_path: str, shutdown: ShutdownCoordinator) -> No
         "models": {"judge": judge_model, "embedding": embedding_model},
         "metrics": settings.metrics,
     }
+    if settings.judge_max_completion_tokens is not None:
+        manifest["judge_max_completion_tokens"] = (
+            settings.judge_max_completion_tokens
+        )
     if provenance is not None:
         manifest["dataset_provenance"] = {
             "generation_run_id": provenance.generation_run_id,

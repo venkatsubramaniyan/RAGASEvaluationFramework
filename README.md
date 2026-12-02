@@ -293,7 +293,7 @@ Open the localhost URL printed by Vite. After adding or changing local
 artifacts, rerun the exporter and use **Refresh dashboard data**. The app
 provides overview, sample exploration, metric analytics, token/cost and API
 trace exploration, experiment comparison, index/provenance, execution history,
-and a quality-gates status page. Unknown, incomplete, or incompatible data is
+and a quality-gates results page. Unknown, incomplete, or incompatible data is
 shown as unavailable rather than inferred as zero. Comparisons suppress score
 deltas when dataset hashes or sample coverage differ.
 
@@ -312,4 +312,117 @@ identifiers, and excludes raw exceptions and request payloads. Dataset text is
 intentionally displayed by this local tool and is not scrubbed; the snapshot
 must be treated as sensitive local data. The dashboard does not upload data,
 but this is not an absolute guarantee against sensitive content in source
-artifacts. Quality-gate thresholds and pass/fail evaluation are not implemented.
+artifacts.
+
+## Requirements 5–7: development evaluation, judge comparison, and quality gates
+
+The prepared Requirement 5 workflow uses the complete 35-sample development
+split, `chunk_size: 500`, `chunk_overlap: 100`, and `top_k: 3`. It writes to a
+new vector-store directory and collection; it does not reuse the baseline
+vector store. Generation and both judge runs use separate configurations and
+distinct scoring run IDs. GPT-4o and GPT-5 score the same immutable generated
+dataset, with all five existing metrics. The holdout split is not used.
+
+Set the model names in the current PowerShell session, then execute the stages
+in order only after authorizing billable work:
+
+```powershell
+$env:GENERATION_MODEL = "gpt-4o-mini"
+$env:EMBEDDING_MODEL = "text-embedding-3-small"
+$env:JUDGE_MODEL_GPT4O = "gpt-4o"
+$env:JUDGE_MODEL_GPT5 = "gpt-5"
+
+uv run python -m pipelines.ingest_documents --config config/rag-r5-development.yaml
+uv run python -m pipelines.generate_evaluation_dataset --config config/evaluation-r5-development-generation.yaml
+uv run python -m utils.validate_development_run --config config/evaluation-r5-development-generation.yaml
+uv run python -m pipelines.run_evaluation --config config/evaluation-r5-development-gpt4o.yaml
+uv run python -m pipelines.run_evaluation --config config/evaluation-r5-development-gpt5.yaml
+uv run python -m utils.judge_comparison --config config/judge-comparison-r5-development.yaml
+uv run python -m utils.quality_gates --config config/quality-gates-r5-development.yaml --run-id r5_dev_gpt4o_20261201
+uv run python -m utils.quality_gates --config config/quality-gates-r5-development.yaml --run-id r5_dev_gpt5_20261201
+uv run python -m utils.dashboard_export
+```
+
+Ingestion must finish before generation. Generation must finish with its
+provenance sidecar before either scoring run starts. Both judge runs validate
+the dataset hash, sample IDs, metric set, generation run, and index fingerprint
+before comparison. The offline validation command between generation and
+scoring checks the complete development count, unique ordered IDs, unchanged
+golden-sample fields, generation manifest, source/index compatibility, and
+retrieved-chunk provenance against the local vector store; it makes no API
+calls. The comparison artifact includes aggregate and paired
+per-sample deltas, per-metric call/usage/cost/duration totals, retry and
+completeness data. A judge score difference describes evaluator disagreement
+on the same answers and contexts; it does not by itself establish a change in
+RAG quality or identify a superior judge.
+Per-metric duration is the sum of recorded metric execution durations and can
+exceed run wall-clock duration when samples execute concurrently.
+
+The comparison command writes the configured JSON report under
+`reports/metrics/judge_comparisons/`. Each gate command writes a distinct
+`quality_gates/results/<scoring-run-id>_<proposal-id>.json` artifact. These
+generated results are ignored by Git and discovered by the local dashboard
+exporter. The proposed gate results are informational until thresholds are
+explicitly approved and enforcement is enabled.
+
+GPT-4o and GPT-5 use the same metric and scoring methodology. The GPT-5
+scoring configuration sets `judge_max_completion_tokens: 4096`; GPT-4o's
+model parameters remain unchanged. This judge completion budget is separate
+from the RAG generation `max_output_tokens` setting.
+`default_output_tokens` is a rate-limit reservation estimate, not a response
+limit; GPT-5 reasoning/output usage may increase actual cost and may exceed
+that estimate. Review actual telemetry and completeness before interpreting
+the comparison.
+
+The quality-gate configuration is versioned and currently marked `proposed`,
+with enforcement disabled. Its sample / aggregate / critical recommended
+minimums are:
+
+| Metric | Sample recommendation | Aggregate recommendation | Critical recommendation |
+| --- | ---: | ---: | ---: |
+| Context precision | 0.60 | 0.80 | 0.85 |
+| Context recall | 0.60 | 0.80 | 0.90 |
+| Faithfulness | 0.70 | 0.85 | 0.90 |
+| Answer relevancy | 0.60 | 0.80 | 0.85 |
+| Answer correctness | 0.70 | 0.80 | 0.90 |
+
+These are provisional discussion values, not approved policy. They are
+intended to flag weak evidence selection, missed policy evidence, unsupported
+claims, irrelevant answers, and factual disagreement; critical samples use
+stricter floors. Critical business checks map factual correctness to answer
+correctness, policy-condition coverage to context recall, and unsupported
+answer grounding to faithfulness. Thresholds require explicit approval metadata
+before enforcement can be enabled. Gate results distinguish pass, fail, and
+incomplete; failed, missing, or invalid results are never substituted with
+zero. The offline gate evaluator makes no LLM calls.
+
+The configuration IDs in these commands are one-shot fresh-run identities.
+Do not rerun billable stages with the same IDs after artifacts exist. To make a
+new execution, choose new generation/scoring IDs and update the comparison and
+gate invocations to reference those exact artifacts; do not overwrite or mix
+datasets, provenance, or judge runs.
+
+The completed 35-sample development evaluations recorded **$1.60108304 for
+GPT-4o** and **$4.42898731 for GPT-5**, or **$6.03007035 combined**. These are
+known recorded estimates, not guaranteed provider-billed totals:
+GPT-5's historical telemetry reports `history_complete`,
+`usage_complete`, and `cost_complete` as false, so its recorded usage and cost
+may be incomplete. Preserve and display these completeness indicators in
+reports; do not present the combined amount as a complete final bill.
+The earlier pre-execution planning estimate of about **$2.51** was based on
+smoke-run usage and is not the completed-run expenditure. Check current
+pricing and set an acceptable budget before any new execution.
+
+For subsequent development RAG experiments, GPT-4o is the provisional primary
+judge and GPT-5 is a secondary judge for selected critical cases and
+significant disagreements. This is an operational choice, not a conclusion
+that GPT-4o is more accurate. Quality thresholds remain proposed, unapproved,
+and unenforced. Retrieval gaps documented for follow-up include INS_022
+(menopause sublimit), INS_032 (domiciliary exclusion), and INS_034 (cashless
+denial rule).
+
+To refresh the local dashboard after producing artifacts, run the exporter
+command above, then start the dashboard as described in the preceding section.
+Comparison and quality-gate outputs are included in the exported snapshot with
+an allowlisted projection; raw answers, contexts, and unknown fields from those
+reports are not copied into these new report sections.

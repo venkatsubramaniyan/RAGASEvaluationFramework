@@ -1,0 +1,11 @@
+schema_version: 1
+gpt4o_run_id: r5_dev_gpt4o_20261201
+gpt5_run_id: r5_dev_gpt5_20261201
+gpt4o_model: gpt-4o
+gpt5_model: gpt-5
+dataset_path: data/evaluation_datasets/r5_dev_gen_20261201.jsonl
+dataset_split: development
+expected_sample_count: 35
+generation_run_id: r5_dev_gen_20261201
+results_directory: reports/metrics
+output_path: reports/metrics/judge_comparisons/r5_dev_gpt4o_vs_gpt5_20261201.json

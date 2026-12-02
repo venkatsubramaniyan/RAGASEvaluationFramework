@@ -184,7 +184,7 @@ export default function App() {
       case 'metrics': return run ? <MetricPage run={run} onSelectSample={onSelectSample} /> : null
       case 'costs': return run ? <CostPage data={loadState.data} run={run} /> : null
       case 'api': return run ? <ApiPage run={run} /> : null
-      case 'compare': return <ComparePage runs={evaluationRuns} />
+      case 'compare': return <ComparePage runs={evaluationRuns} reports={loadState.data.judge_comparisons ?? []} />
       case 'provenance': return <ProvenancePage data={loadState.data} />
       case 'history': return <HistoryPage runs={loadState.data.runs} />
       case 'quality': return <QualityPage data={loadState.data} />

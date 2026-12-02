@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { ComparePage } from './Governance'
-import type { DashboardRun } from '../types'
+import { ComparePage, QualityPage } from './Governance'
+import type { DashboardData, DashboardRun, JudgeComparisonReport, QualityGateResult } from '../types'
 
 function scoringRuns(datasetHashes: [string, string], coverage: [string[], string[]]): DashboardRun[] {
   return ['run-a', 'run-b'].map((run_id, index) => ({
@@ -36,5 +36,148 @@ describe('experiment comparability warnings', () => {
 
     expect(screen.getAllByText(/sample coverage differs/).length).toBe(2)
     expect(screen.queryByText('Δ vs baseline')).not.toBeInTheDocument()
+  })
+})
+
+describe('quality gate and captured judge reports', () => {
+  it('renders sample, aggregate, and critical quality-gate outcomes without implying enforcement', () => {
+    const metrics = Object.fromEntries(['context_precision', 'context_recall', 'faithfulness', 'answer_relevancy', 'answer_correctness'].map((metric) => [
+      metric,
+      { score: 0.9, minimum_score: 0.8, status: 'pass' as const },
+    ]))
+    const sample = {
+      sample_id: 'sample-critical',
+      category: 'coverage',
+      scenario_type: 'conditions',
+      severity: 'critical',
+      evaluation_status: 'completed',
+      sample_gate_status: 'pass',
+      sample_metrics: metrics,
+      critical_gate_status: 'pass',
+      critical_metrics: metrics,
+      business_checks: {
+        factual_correctness: { metric: 'answer_correctness', score: 0.9, minimum_score: 0.8, status: 'pass' },
+      },
+    }
+    const result = {
+      schema_version: 1,
+      artifact_type: 'quality_gate_result',
+      artifact_path: 'quality_gates/results/score-gpt4o.json',
+      proposal_id: 'r5-proposal',
+      overall_status: 'pass',
+      metric_order: Object.keys(metrics),
+      dataset: {
+        sha256: 'a'.repeat(64),
+        split: 'development',
+        sample_count: 1,
+        generation_run_id: 'generation-r5',
+        index_fingerprint: 'b'.repeat(64),
+        provenance_sha256: 'c'.repeat(64),
+      },
+      run: {
+        run_id: 'score-gpt4o',
+        model: 'gpt-4o',
+        status: 'completed',
+        completed_samples: 1,
+        failed_samples: 0,
+        duration_seconds: 1,
+        results_status: 'available',
+        summary_status: 'consistent',
+        validation_status: 'complete',
+      },
+      thresholds: { status: 'proposed', enforcement_enabled: false, approved: false },
+      levels: {
+        sample: { status: 'pass', sample_count: 1, passed_samples: 1, failed_samples: 0, incomplete_samples: 0, samples: [sample] },
+        aggregate: { status: 'pass', sample_count: 1, metrics },
+        critical: { status: 'pass', sample_count: 1, passed_samples: 1, failed_samples: 0, incomplete_samples: 0, severity_values: ['critical'], samples: [sample] },
+      },
+      telemetry_completeness: {
+        artifact_status: 'available',
+        history_complete: true,
+        usage_complete: true,
+        cost_complete: true,
+        totals: null,
+      },
+      enforcement: { enabled: false, approved: false, status: 'not_enforced', would_pass: true },
+    } as QualityGateResult
+    const data = {
+      schema_version: 1,
+      exported_at: '2026-12-01T00:00:00Z',
+      pricing: null,
+      datasets: [],
+      index_manifests: [],
+      runs: [],
+      quality_gates: { configured: true, artifacts: [], results: [result] },
+      judge_comparisons: [],
+      diagnostics: [],
+    } as DashboardData
+
+    render(<QualityPage data={data} />)
+
+    expect(screen.getByText('Sample level: pass')).toBeInTheDocument()
+    expect(screen.getByText('Aggregate level: pass')).toBeInTheDocument()
+    expect(screen.getByText('Critical level: pass')).toBeInTheDocument()
+    expect(screen.getByText('Not enforced')).toBeInTheDocument()
+    expect(screen.getByText('sample-critical')).toBeInTheDocument()
+  })
+
+  it('renders structured paired judge deltas and their interpretation', () => {
+    const report = {
+      schema_version: 1,
+      artifact_type: 'judge_comparison',
+      artifact_path: 'reports/metrics/judge_comparisons/comparison.json',
+      comparison_id: 'score-gpt4o_vs_score-gpt5',
+      comparison_status: 'complete',
+      dataset: {
+        sha256: 'a'.repeat(64),
+        split: 'development',
+        sample_count: 1,
+        generation_run_id: 'generation-r5',
+        index_fingerprint: 'b'.repeat(64),
+        provenance_sha256: 'c'.repeat(64),
+      },
+      metric_order: ['faithfulness'],
+      judges: {
+        gpt4o: {
+          run_id: 'score-gpt4o', model: 'gpt-4o', status: 'completed',
+          duration_seconds: 1, total_samples: 1, completed_samples: 1,
+          failed_samples: 0, missing_samples: 0, failure_rate: 0,
+          incomplete_rate: 0, telemetry_status: 'available',
+          summary_status: 'consistent',
+          history_complete: true, usage_complete: true, cost_complete: true,
+          totals: { logical_llm_calls: 1, total_tokens: 10, cost_usd: '0.01' },
+          metric_usage: { faithfulness: { totals: { logical_llm_calls: 1, total_tokens: 10, cost_usd: '0.01' }, duration_seconds: 0.5, execution_count: 1, failed_executions: 0 } },
+        },
+        gpt5: {
+          run_id: 'score-gpt5', model: 'gpt-5', status: 'completed',
+          duration_seconds: 2, total_samples: 1, completed_samples: 1,
+          failed_samples: 0, missing_samples: 0, failure_rate: 0,
+          incomplete_rate: 0, telemetry_status: 'available',
+          summary_status: 'consistent',
+          history_complete: true, usage_complete: true, cost_complete: true,
+          totals: { logical_llm_calls: 1, total_tokens: 20, cost_usd: '0.02' },
+          metric_usage: { faithfulness: { totals: { logical_llm_calls: 1, total_tokens: 20, cost_usd: '0.02' }, duration_seconds: 1, execution_count: 1, failed_executions: 0 } },
+        },
+      },
+      aggregate_differences: {
+        faithfulness: {
+          gpt4o_run_aggregate: 0.8, gpt5_run_aggregate: 0.9,
+          paired_gpt4o_mean: 0.8, paired_gpt5_mean: 0.9,
+          paired_sample_count: 1, delta_gpt5_minus_gpt4o: 0.1,
+          delta_status: 'comparable',
+        },
+      },
+      per_sample: [{
+        sample_id: 'sample-1', category: 'coverage', severity: 'critical',
+        gpt4o_status: 'completed', gpt5_status: 'completed',
+        metrics: { faithfulness: { gpt4o_score: 0.8, gpt5_score: 0.9, delta_gpt5_minus_gpt4o: 0.1 } },
+      }],
+    } as JudgeComparisonReport
+
+    render(<ComparePage runs={[]} reports={[report]} />)
+
+    expect(screen.getByText(/judge disagreement/)).toBeInTheDocument()
+    expect(screen.getAllByText('10.00 pp').length).toBe(2)
+    expect(screen.getByText('sample-1')).toBeInTheDocument()
   })
 })
