@@ -31,6 +31,7 @@ from utils.validate_development_run import (
 
 
 GENERATION_RUN_ID = "generation-r5"
+HOLDOUT_GENERATION_RUN_ID = "generation-holdout"
 GPT4O_RUN_ID = "score-gpt4o"
 GPT5_RUN_ID = "score-gpt5"
 METRICS = list(QUALITY_METRICS)
@@ -86,7 +87,7 @@ def _scores(value: float) -> dict:
     return {metric: value for metric in METRICS}
 
 
-def _samples(count: int = 2) -> list[EvaluationSample]:
+def _samples(count: int = 2, split: str = "development") -> list[EvaluationSample]:
     records = []
     for index in range(count):
         sample_id = (
@@ -109,17 +110,28 @@ def _samples(count: int = 2) -> list[EvaluationSample]:
             "category": "coverage",
             "scenario_type": "conditions",
             "severity": severity,
-            "split": "development",
+            "split": split,
             "response": "Synthetic answer",
-            "retrieved_contexts": ["Synthetic retrieved context"],
-            "retrieved_chunk_ids": [f"chunk-{sample_id}"],
+            "retrieved_contexts": [
+                f"Synthetic retrieved context {position}" for position in range(3)
+            ],
+            "retrieved_chunk_ids": [
+                f"chunk-{sample_id}-{position}" for position in range(3)
+            ],
         }))
     return records
 
 
-def _write_dataset(root: Path, sample_count: int = 2):
-    samples = _samples(sample_count)
-    dataset_path = root / "data" / "r5-development.jsonl"
+def _write_dataset(
+    root: Path,
+    sample_count: int = 2,
+    split: str = "development",
+    run_id: str = GENERATION_RUN_ID,
+):
+    samples = _samples(sample_count, split)
+    dataset_path = root / "data" / (
+        "r5-development.jsonl" if split == "development" else f"{run_id}.jsonl"
+    )
     dataset_path.parent.mkdir(parents=True, exist_ok=True)
     dataset_path.write_text(
         "".join(sample.model_dump_json() + "\n" for sample in samples),
@@ -145,17 +157,25 @@ def _write_dataset(root: Path, sample_count: int = 2):
     sources = {}
     completed = {}
     for sample in samples:
-        chunk_id = sample.retrieved_chunk_ids[0]
-        sources[chunk_id] = {"document": "synthetic.pdf", "page_number": 1}
-        completed[sample.test_id] = {"retrieved_chunk_ids": [chunk_id]}
+        for chunk_id in sample.retrieved_chunk_ids:
+            sources[chunk_id] = {"document": "synthetic.pdf", "page_number": 1}
+        completed[sample.test_id] = {
+            "retrieved_chunk_ids": sample.retrieved_chunk_ids
+        }
     write_provenance(
-        dataset_path, GENERATION_RUN_ID, index_manifest, sources, completed
+        dataset_path, run_id, index_manifest, sources, completed
     )
     digest = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
     return samples, dataset_path, digest, index_manifest
 
 
-def _quality_config(root: Path, dataset_path: Path, count: int = 2):
+def _quality_config(
+    root: Path,
+    dataset_path: Path,
+    count: int = 2,
+    split: str = "development",
+    generation_run_id: str = GENERATION_RUN_ID,
+):
     minimums = {metric: 0.5 for metric in METRICS}
     rationales = {metric: "Synthetic test recommendation." for metric in METRICS}
     return QualityGateConfig.model_validate({
@@ -165,9 +185,9 @@ def _quality_config(root: Path, dataset_path: Path, count: int = 2):
         "enforcement_enabled": False,
         "approval": {"approved": False, "approved_by": None, "approved_at": None},
         "dataset_path": str(dataset_path),
-        "dataset_split": "development",
+        "dataset_split": split,
         "expected_sample_count": count,
-        "generation_run_id": GENERATION_RUN_ID,
+        "generation_run_id": generation_run_id,
         "results_directory": str(root / "reports" / "metrics"),
         "output_directory": str(root / "quality_gates" / "results"),
         "sample": {"minimum_scores": minimums, "rationales": rationales},
@@ -189,11 +209,16 @@ def _write_scoring_run(root: Path, run_id: str, model: str, dataset_hash: str,
                        index_manifest: IndexManifest, samples: list[EvaluationSample],
                        scores: dict[str, dict] | None = None,
                        statuses: dict[str, str] | None = None,
-                       *, provenance_hash: str | None = None) -> None:
+                       *, provenance_hash: str | None = None,
+                       dataset_path: Path | None = None,
+                       split: str = "development",
+                       generation_run_id: str = GENERATION_RUN_ID) -> None:
     score_dir = root / "reports" / "metrics"
     score_dir.mkdir(parents=True, exist_ok=True)
     provenance = read_provenance(
-        root / "data" / "r5-development.jsonl", dataset_hash, samples
+        dataset_path or root / "data" / "r5-development.jsonl",
+        dataset_hash,
+        samples,
     )
     provenance_hash = provenance_hash or provenance_identity(provenance)
     _write_json(score_dir / f"{run_id}.manifest.json", {
@@ -202,11 +227,11 @@ def _write_scoring_run(root: Path, run_id: str, model: str, dataset_hash: str,
         "pipeline": "evaluation_scoring",
         "input_dataset_hash": dataset_hash,
         "sample_ids": [sample.test_id for sample in samples],
-        "splits": ["development"],
+        "splits": [split],
         "models": {"judge": model, "embedding": "text-embedding-3-small"},
         "metrics": METRICS,
         "dataset_provenance": {
-            "generation_run_id": GENERATION_RUN_ID,
+            "generation_run_id": generation_run_id,
             "index_fingerprint": index_manifest.index_fingerprint,
             "provenance_sha256": provenance_hash,
         },
@@ -421,6 +446,46 @@ def test_quality_gates_report_proposed_results_without_enforcing(tmp_path):
         "would_pass": True,
     }
     assert "Synthetic question" not in json.dumps(report)
+
+
+@pytest.mark.unit
+def test_holdout_quality_gate_and_dashboard_keep_the_holdout_split(tmp_path):
+    samples, dataset_path, dataset_hash, index = _write_dataset(
+        tmp_path,
+        sample_count=15,
+        split="holdout",
+        run_id=HOLDOUT_GENERATION_RUN_ID,
+    )
+    _write_scoring_run(
+        tmp_path,
+        "score-holdout",
+        "gpt-4o",
+        dataset_hash,
+        index,
+        samples,
+        dataset_path=dataset_path,
+        split="holdout",
+        generation_run_id=HOLDOUT_GENERATION_RUN_ID,
+    )
+    report = build_quality_gate_result(
+        _quality_config(
+            tmp_path,
+            dataset_path,
+            count=15,
+            split="holdout",
+            generation_run_id=HOLDOUT_GENERATION_RUN_ID,
+        ),
+        "score-holdout",
+    )
+    assert report["dataset"]["split"] == "holdout"
+    assert report["dataset"]["sample_count"] == 15
+
+    result_path = tmp_path / "quality_gates" / "results" / "holdout.json"
+    _write_json(result_path, report)
+    data = build_dashboard_data(tmp_path)
+
+    assert len(data["quality_gates"]["results"]) == 1
+    assert data["quality_gates"]["results"][0]["dataset"]["split"] == "holdout"
 
 
 @pytest.mark.unit

@@ -321,7 +321,8 @@ split, `chunk_size: 500`, `chunk_overlap: 100`, and `top_k: 3`. It writes to a
 new vector-store directory and collection; it does not reuse the baseline
 vector store. Generation and both judge runs use separate configurations and
 distinct scoring run IDs. GPT-4o and GPT-5 score the same immutable generated
-dataset, with all five existing metrics. The holdout split is not used.
+dataset, with all five existing metrics. The holdout split is excluded from
+development scoring and is reserved for the separate final validation below.
 
 Set the model names in the current PowerShell session, then execute the stages
 in order only after authorizing billable work:
@@ -527,3 +528,94 @@ cost remain unknown. Repeatability and judge variability cannot be estimated
 from one run per configuration. The dashboard comparison page presents these
 as evidence for review, not an automatic declaration that either experiment
 is better.
+
+## Assignment 3: final holdout validation (Requirement 11)
+
+The final holdout evaluation has completed using the frozen provisional
+baseline: 500-token chunks, 100-token overlap, Top K 3, `gpt-4o-mini`
+generation, `text-embedding-3-small` embeddings, GPT-4o judging, and the same
+five RAGAS metrics. It reused the existing `insurance_policies_r5_dev_500`
+index without rebuilding it: 71 chunks, fingerprint
+`b06ad665b4c103c710a68ad162fd970abf7199bdf733a6a61f1df0038032cf91`.
+
+Generation run `r11_holdout_gen_20261202` produced 15/15 unique holdout
+samples, with nonempty responses and three retrieved contexts per sample.
+Scoring run `r11_holdout_gpt4o_20261202` completed 15/15 records with all five
+metrics and no failed samples. The generated dataset SHA-256 is
+`336e69486c42e0e989f19ce032b0b0bc5fa4fe1d71fbcc7e6885972d141605fe`; the
+source holdout golden-set SHA-256 is
+`b1047f6b94a92a6403bee75fb7b913af52969eaba5cb2d2cd1580762e541e5ef`.
+The runs, manifests and dashboard export preserve the holdout split and index
+provenance separately from development artifacts.
+
+### Holdout results
+
+The aggregate holdout scores and descriptive differences from the Requirement
+5 GPT-4o development run are:
+
+| Metric | Development (35) | Holdout (15) | Holdout minus development |
+| --- | ---: | ---: | ---: |
+| Context precision | 0.759524 | 0.611111 | -0.148413 |
+| Context recall | 0.871429 | 0.800000 | -0.071429 |
+| Faithfulness | 0.864524 | 0.778788 | -0.085736 |
+| Answer relevancy | 0.773451 | 0.695666 | -0.077785 |
+| Answer correctness | 0.614185 | 0.450067 | -0.164118 |
+
+These are different sample sets, not paired results. The deltas are descriptive
+only; the single 15-sample holdout run does not establish statistical
+significance or generalization certainty.
+
+The holdout **failed the provisional advisory quality gates**: 1/15 samples
+passed individual thresholds and 14/15 failed; 1/5 aggregate metric thresholds
+passed (context recall), and 0/7 business-critical samples passed. The
+business-check pass counts were 0/7 for factual correctness, 6/7 for policy
+conditions, and 3/7 for unsupported-answer grounding. The thresholds remain
+proposed and unapproved, and enforcement remains disabled. No thresholds or
+frozen evaluation settings were tuned in response to these results.
+
+### Concerning RAG cases
+
+- **INS_041 — factual answer/calculation error:** Retrieved evidence states
+  oral chemotherapy is limited to 10% of the sum insured, subject to a maximum
+  of ₹1 lakh. For ₹8 lakh, the answer should be ₹80,000, but the generated
+  answer gave the ₹1 lakh maximum.
+- **INS_042 — retrieval omission and abstention:** Retrieved contexts did not
+  contain the rule that the specific waiting period applies afresh to the
+  increased portion after an enhancement. The answer abstained, while the
+  reference says the rule applies to the extent of the increase.
+- **INS_045 — retrieval omission and abstention:** Retrieved contexts did not
+  contain the exclusion for treatment outside India. The answer said coverage
+  could not be determined, while the reference says such treatment is
+  excluded.
+- **INS_049 — missed decisive deadline and incorrect answer:** Retrieval
+  included the general 30-day claim decision clause but missed the
+  investigation-specific rule: investigation is to be completed within 30
+  days, and the insurer has 45 days to settle or reject after receiving the
+  last necessary document. The answer incorrectly gave 30 days for the
+  settlement/rejection deadline.
+
+### Judge-sensitive and ambiguous cases
+
+For **INS_039, INS_043, INS_044, and INS_047**, the generated answers align
+with their references and relevant evidence is present in retrieved contexts,
+yet GPT-4o answer-correctness scores are below the proposed threshold. These
+are judge/metric-sensitive findings for manual review, not confirmed RAG answer
+errors. **INS_050** is separately ambiguous: the question does not identify a
+procedure or circumstances, and the answer asks for details in line with the
+reference's uncertainty; low metric scores should not be treated as a clear
+factual failure.
+
+### Cost, telemetry, and limitations
+
+The telemetry-estimated cost was **$0.00292686 for generation** and
+**$0.69073336 for scoring**, totaling **$0.69366022**. Generation recorded
+17,786 tokens, 15 LLM calls and 15 embedding calls; scoring recorded 236,235
+tokens, 180 LLM calls, 60 embedding calls, and 240 HTTP attempts. Both runs
+recorded zero retries. Usage, known cost, and execution history are marked
+complete. This is a telemetry estimate, not the provider's final billed
+amount.
+
+The findings warrant review of the missed policy clauses and the INS_041
+calculation error. The holdout results must not be used to tune the baseline or
+quality thresholds. No additional evaluation or API calls were performed
+after this frozen run.

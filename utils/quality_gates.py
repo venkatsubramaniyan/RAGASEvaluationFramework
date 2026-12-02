@@ -37,7 +37,7 @@ def _read_dataset(config: QualityGateConfig):
     try:
         samples = load_jsonl(path, EvaluationSample)
     except (OSError, ValueError, ValidationError):
-        raise ValueError("The captured development dataset is invalid") from None
+        raise ValueError("The captured dataset is invalid") from None
     if path.read_bytes() != original:
         raise ValueError("The captured dataset changed while it was being read")
     dataset_hash = hashlib.sha256(original).hexdigest()
@@ -47,7 +47,7 @@ def _read_dataset(config: QualityGateConfig):
         or len(set(ids)) != len(ids)
         or any(sample.split != config.dataset_split for sample in samples)
     ):
-        raise ValueError("The captured dataset does not match the development scope")
+        raise ValueError("The captured dataset does not match the configured split")
     provenance = read_provenance(path, dataset_hash, samples)
     if provenance is None or provenance.generation_run_id != config.generation_run_id:
         raise ValueError("The captured dataset lacks matching verified provenance")
@@ -103,7 +103,7 @@ def _validate_artifacts(run_id: str, config: QualityGateConfig, samples: list,
     if (
         manifest.get("input_dataset_hash") != dataset_hash
         or manifest.get("sample_ids") != sample_ids
-        or manifest.get("splits") != ["development"]
+        or manifest.get("splits") != [config.dataset_split]
         or manifest.get("metrics") != list(QUALITY_METRICS)
     ):
         raise ValueError("Scoring manifest does not match the captured dataset and metric set")
